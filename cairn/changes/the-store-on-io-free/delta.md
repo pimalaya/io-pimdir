@@ -3,7 +3,7 @@ cairn: delta
 change: the-store-on-io-free
 ---
 
-Written for phase A; phases B and C get their delta when the open points are ruled. Target files: cli.md, store.md, search.md, and a new pim.md.
+Target files: a new pim.md, search.md.
 
 ## ADDED Requirements
 
@@ -20,9 +20,3 @@ io-pimdir SHALL offer, behind the feature `pim`, an io-pim backend over a store,
 ### Requirement: A filter evaluated on a raw message
 
 io-pimdir SHALL offer, behind the feature `pim`, a function telling whether a raw message with its flags is a hit of a `PimSearchFilter`, its terms matched as the store's mail matcher matches them.
-
-## MODIFIED Requirements
-
-### Requirement: The CLI
-
-The `pimdir` binary SHALL ship as a crate of its own, versioned apart from the library, over the library's public API only.
