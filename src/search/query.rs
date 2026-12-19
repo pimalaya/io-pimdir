@@ -822,10 +822,10 @@ const DAY: i64 = 86_400;
 
 /// The first instant of year 0, the earliest an RFC 3339 instant spells:
 /// `0000-01-01T00:00:00Z`.
-const YEAR_ZERO: i64 = -62_167_219_200;
+pub(crate) const YEAR_ZERO: i64 = -62_167_219_200;
 
 /// The last instant a four-digit year states: `9999-12-31T23:59:59Z`.
-const YEAR_LAST: i64 = 253_402_300_799;
+pub(crate) const YEAR_LAST: i64 = 253_402_300_799;
 
 /// The span of one date point, `[start, end)` in Unix seconds, its days
 /// read in `zone`; a relative amount spans its instant, which may lie

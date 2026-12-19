@@ -63,6 +63,12 @@
 //! item reads: no error says so, so a reader showing a kind takes its
 //! domain's feature.
 //!
+//! ## io-pim
+//!
+//! The `pim` module (feature `pim`, with `mail`) evaluates an io-pim
+//! search filter on a message with the mail matcher, for a binding holding
+//! raw messages; it needs no SQLite.
+//!
 //! ## Conventions
 //!
 //! The crate is `no_std` with `alloc`; `std` enters behind `client`.
@@ -119,6 +125,9 @@ pub mod load;
 pub mod mutate;
 pub mod object;
 pub mod open;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod placement;
 pub mod property;
 pub mod reference;

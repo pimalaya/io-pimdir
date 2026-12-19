@@ -208,7 +208,14 @@ fn node(node: &PimdirQuery, mail: &PimdirMail, now: i64, zone: &TimeZone) -> boo
     }
 }
 
-fn term(predicate: &PimdirQueryPredicate, mail: &PimdirMail, now: i64, zone: &TimeZone) -> bool {
+/// Whether `mail` answers one predicate, its dates read in `zone` and back
+/// from `now` (Unix seconds).
+pub(crate) fn term(
+    predicate: &PimdirQueryPredicate,
+    mail: &PimdirMail,
+    now: i64,
+    zone: &TimeZone,
+) -> bool {
     let holds = |name: &str, text: &PimdirQueryText| fold::holds(mail.extract.column(name), text);
     match predicate {
         PimdirQueryPredicate::Text { field, text } => match field {
@@ -232,10 +239,7 @@ fn term(predicate: &PimdirQueryPredicate, mail: &PimdirMail, now: i64, zone: &Ti
         PimdirQueryPredicate::Mid(id) => mail.summary.message_id.as_ref() == Some(id),
         PimdirQueryPredicate::Date(range) => {
             let (since, until) = range.bounds(now, zone);
-            let key = mail.sort_key.as_str();
-            !key.is_empty()
-                && since.is_none_or(|since| key >= time::rfc3339(since).as_str())
-                && until.is_none_or(|until| key < time::rfc3339(until).as_str())
+            dated(mail, since, until)
         }
         PimdirQueryPredicate::HasProperty(_)
         | PimdirQueryPredicate::Status(_)
@@ -251,6 +255,18 @@ fn term(predicate: &PimdirQueryPredicate, mail: &PimdirMail, now: i64, zone: &Ti
         | PimdirQueryPredicate::Label(_)
         | PimdirQueryPredicate::Property { .. } => false,
     }
+}
+
+/// Whether `mail` is dated within `[since, until)`, Unix seconds, either
+/// side `None` open, as bounded by [`PimdirQueryDateRange::bounds`]: an
+/// undated message is in no range.
+///
+/// [`PimdirQueryDateRange::bounds`]: crate::search::query::PimdirQueryDateRange::bounds
+pub(crate) fn dated(mail: &PimdirMail, since: Option<i64>, until: Option<i64>) -> bool {
+    let key = mail.sort_key.as_str();
+    !key.is_empty()
+        && since.is_none_or(|since| key >= time::rfc3339(since).as_str())
+        && until.is_none_or(|until| key < time::rfc3339(until).as_str())
 }
 
 #[cfg(test)]

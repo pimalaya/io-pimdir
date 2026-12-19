@@ -40,6 +40,7 @@ contact = ["dep:unicode-normalization", "dep:vcard-rs"]
 calendar = ["dep:ical-rs", "dep:unicode-normalization"]
 search = ["client", "dep:unicode-normalization"]
 indexer = ["mail", "contact", "calendar"]
+pim = ["mail", "dep:io-pim"]
 cli = ["client", "search", "indexer", "dep:anyhow", "dep:clap", "jiff/std", "dep:pimalaya-cli", "dep:schemars", "dep:simd-cpu"]
 vendored = ["rusqlite?/bundled"]
 
@@ -58,6 +59,7 @@ required-features = ["cli"]
 pimalaya-cli = { version = "0.6", default-features = false, features = ["build"], optional = true }
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 pimdir-generator = { path = "spec/generator" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 sha2 = { version = "0.11", default-features = false }
@@ -70,6 +72,7 @@ clap = { version = "4.4", default-features = false, features = ["derive", "std",
 encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
 fs4 = { version = "1.1", default-features = false, features = ["sync"], optional = true }
 ical-rs = { version = "0.7.3", default-features = false, features = ["parser", "tzdb"], optional = true }
+io-pim = { version = "0.1", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, features = ["alloc", "tzdb-bundle-always"] }
 log = { version = "0.4", default-features = false }
 mime-rs = { version = "0.2.1", default-features = false, features = ["parser", "base64", "encoding"], optional = true }
@@ -87,3 +90,12 @@ rustix = { version = "1", default-features = false, features = ["fs", "mm", "pro
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", default-features = false, optional = true }
+
+[patch.crates-io]
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-pim.path = "../io-pim"
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "coroutine-v2" }
