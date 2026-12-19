@@ -31,7 +31,7 @@ This change only brings the store into Himalaya: the libraries pushed, Himalaya 
    - the store reader with the queue overlaid, the short-lived producer per batch, the performer resolution, the store identity, the listings from summaries, the staged writes (flags, copy, move, delete, add, send);
    - errors as io-pim's `PimError` with their codes and the store's messages, no anyhow, no command name of an application;
    - outputs as io-pim's types, Himalaya converting to its own as it does for every binding;
-   - the search query reaches it through the params (open point 1), not stashed on the config before the run.
+   - the search evaluated on the params' filter (open point 1), no query stashed on the config before the run.
 2. **The search hit** (io-pim cairn, search-evaluated-in-the-binding): `io_pimdir::pim::pim_search_hit(filter, raw, flags)`; io-maildir and io-mbox depend on `io-pimdir/pim` + `mail` and evaluate in their coroutine; `PimSearchMatch` leaves io-pim.
 3. **io-pim-backends** gains `Backend::Pimdir(PimEndpoint<PimdirPimConfig>)`, feature `pimdir`.
 4. **Himalaya** drops `pim_backend!`, `HimalayaBackend`, its aliases, src/pimdir/pim.rs, the `search` module of src/app.rs and `SearchEmailsQuery::matches`; its raw `pimdir` commands keep using io-pimdir's client directly.
@@ -46,7 +46,7 @@ The backend still blocks inside its `async fn`, as it does in Himalaya today; io
 
 ## Open points
 
-1. **The search query.** pimdir searches its index with the whole SEARCH §8 query, richer than `PimSearchFilter`, which Himalaya stashes on the config today. Proposed: io-pim's `PimSearch` carries the query text too (`text: Option<&str>`, the family's one search language), which pimdir parses and the other backends ignore.
+1. **The search query.** Closed on 2026-12-19: the pimdir backend searches with the filter's pushdown and evaluates each item with pimdir's mail matcher, which `pim_search_hit` serves on the filter as it serves Maildir and mbox; the query stashed on the config goes and `PimSearch` is unchanged (night.md, ruling 1).
 2. **The 517k-store performance gate** (what-the-consumers-need, D7) is not run: no path of the store changes, only who calls it.
 
 ## Later, out of this change

@@ -3,8 +3,8 @@ cairn: tasks
 change: the-store-on-io-free
 ---
 
-- [ ] Owner answer on open point 1
-- [ ] io-pim: `PimSearch` carries the query text; `PimSearchMatch` removed
+- [x] Open point 1 closed (2026-12-19, night.md ruling 1)
+- [ ] io-pim: `PimSearchMatch` removed
 - [ ] io-pimdir: feature `pim`, `PimdirPimConfig` moved and generic, `pim_search_hit`
 - [ ] io-maildir, io-mbox: the search evaluated in the coroutine
 - [ ] io-pim-backends: `Backend::Pimdir`
