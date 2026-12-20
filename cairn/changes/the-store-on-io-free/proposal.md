@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: the-store-on-io-free
-status: draft
+status: active
 created: 2026-12-19
 ---
 
@@ -58,3 +58,7 @@ What the surveys of 2026-12-19 found, kept for the changes to come:
 - The glue cardamum, calendula, unfog and carillon copy (`queue/{show,cancel}.rs` in four of them) moves into the library when they migrate.
 - The `pimdir` CLI leaves the crate (a workspace member with its own version, public API only) before the first breaking release.
 - journal and alarmd (0.8) and linux-old stay out; a-host-supplies-only-io is closed as superseded when the 2.0.0 change is written.
+
+## Landed, 2026-12-20
+
+The code of "What changes" landed in the night of 2026-12-19 (night.md, journal.md), folded into spec/pim.md and search.md, logged in log/2026-12-20-the-store-on-io-free.md. It differs from the text above in three points: `pim_search_hit` takes a `PimdirMail` the caller builds (`pim_search_hit(filter, &PimdirMail)`), and the feature `pim` needs `mail` alone, no `client`, so io-maildir and io-mbox pull no SQLite; the backend is `io_pimdir::client::pim::PimdirPimConfig` under `all(client, pim)`, no new feature; Himalaya's raw `pimdir` commands run on the backend's session (`PimdirPimSession`) through `PimEndpoint::session_mut()`, keeping only what they alone print. The change stays `active` until its scope is met: the libraries pushed, Himalaya on git pins and coroutine-v2 merged into master, all the owner's.

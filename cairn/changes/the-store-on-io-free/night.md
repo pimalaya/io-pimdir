@@ -88,3 +88,8 @@ The scratchpad is a tmpfs. Rebuild it before the first gate:
 ## Journal
 
 The orchestrator appends to journal.md beside this file after each step: what ran, the gate numbers, the commit ids, any stop. The morning report is its last entry: what landed, the gates, what is left before the push.
+
+## Ruled at the start of the night (2026-12-19)
+
+8. **A search day carries its bounds.** `PimSearchFilter::Date`, `AfterDate` and `BeforeDate` hold a `PimSearchDay`: the day (`NaiveDate`, which the server translations read as today) and its span in the user's zone, `[start, end)` in Unix seconds, computed by Himalaya's lowering. `pim_search_hit` reads the span: `Date` is `start <= t < end`, `AfterDate` is `t >= end`, `BeforeDate` is `t < start`. No zone travels, and Maildir and mbox keep v3's days in the user's zone (the local suite runs in Asia/Kolkata).
+9. **If time and credit are left** (owner, 2026-12-19): agents try migrating Cardamum and Calendula onto coroutine-v2, to see whether it holds; same grants, after task 3.
