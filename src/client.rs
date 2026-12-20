@@ -66,6 +66,9 @@ pub mod blobs;
 mod capability;
 pub mod diagnostics;
 pub mod modes;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod producer;
 mod property;
 pub mod reader;

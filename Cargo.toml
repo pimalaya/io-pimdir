@@ -40,7 +40,7 @@ contact = ["dep:unicode-normalization", "dep:vcard-rs"]
 calendar = ["dep:ical-rs", "dep:unicode-normalization"]
 search = ["client", "dep:unicode-normalization"]
 indexer = ["mail", "contact", "calendar"]
-pim = ["mail", "dep:io-pim"]
+pim = ["mail", "dep:chrono", "dep:io-free", "dep:io-pim", "dep:secrecy"]
 cli = ["client", "search", "indexer", "dep:anyhow", "dep:clap", "jiff/std", "dep:pimalaya-cli", "dep:schemars", "dep:simd-cpu"]
 vendored = ["rusqlite?/bundled"]
 
@@ -68,10 +68,12 @@ tempfile = { version = "3", default-features = false }
 [dependencies]
 anyhow = { version = "1", default-features = false, features = ["std"], optional = true }
 blake3 = { version = "1", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
 clap = { version = "4.4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"], optional = true }
 encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
 fs4 = { version = "1.1", default-features = false, features = ["sync"], optional = true }
 ical-rs = { version = "0.7.3", default-features = false, features = ["parser", "tzdb"], optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-pim = { version = "0.1", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, features = ["alloc", "tzdb-bundle-always"] }
 log = { version = "0.4", default-features = false }
@@ -79,6 +81,7 @@ mime-rs = { version = "0.2.1", default-features = false, features = ["parser", "
 pimalaya-cli = { version = "0.6", default-features = false, features = ["prompt", "terminal"], optional = true }
 rusqlite = { version = "0.43", default-features = false, features = ["cache"], optional = true }
 schemars = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
+secrecy = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 simd-cpu = { version = "0.1", default-features = false, features = ["std"], optional = true }
