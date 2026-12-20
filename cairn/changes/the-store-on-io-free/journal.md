@@ -19,3 +19,8 @@
 - Gates at baseline after each task: local 1450/1456, HTTP 328/332, Stalwart IMAP at baseline once the SMTP throttled cases are rerun spaced (688/697 first pass), JMAP 575/575 (one better than baseline).
 - Known differences, logging only: the info log after a queued pimdir send no longer names `himalaya pimdir queue list`; store logs come from the io-pimdir target.
 - Left for the owner: the memo question (keep across failed commands, the 4 HTTP cases, or clear like v3); push of every touched repo, replacing path patches with git pins and relocking (Himalaya, io-pim-backends, io-maildir, io-mbox, io-pimdir, cardamum, calendula), CI green, then the squash merge of coroutine-v2; the suspected v3 pushdown bug (user-zone day as UTC day keys) kept; io-pimdir with `pim` needs Rust 1.92 through pimalaya-config; commits are unsigned and may want re-signing before the push.
+
+## Owner answers of the morning (2026-12-20)
+
+- Keeping a command secret after a failed command is a bug: Himalaya now clears the memo after any failed command (33e93947 before re-signing); HTTP parity 332/332, tests and the 18 clippy sets pass.
+- Sign everything and push the chain: every commit re-signed with trees unchanged; path patches turned into git pins and relocked bottom up; pushed io-env, io-env-std, io-time, io-time-std, io-free, io-http, io-pim, io-pimdir, io-smtp, io-imap, io-jmap, io-gmail, io-msgraph, io-maildir, io-mbox, io-pim-backends (repo created public, squash only, discussions, root tag), himalaya, cardamum, calendula. io-env-std and io-time-std carry two relock commits each (a first relock pushed with a stale lock, a force push refused, fixed by a second commit).
