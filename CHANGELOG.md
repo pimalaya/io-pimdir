@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Added the feature `pim` and the module `pim`: `pim_search_hit` tells whether a `PimdirMail` is a hit of an io-pim search filter, evaluated with the store's mail matcher, and `pim_search_flags` spells a message's flags as it reads them. It needs `mail`, not `client`, so a Maildir or mbox binding pulls no SQLite.
 - Added the io-pim backend over a store, `client::pim` (features `client` and `pim`): `PimdirPimConfig`, `PimdirPimSession` and its operations, `PimdirPimError`. Reads go through the reader with the queue overlaid, writes are staged for the owner, and the capabilities block inside their futures.
 
+### Changed
+
+- Raised the minimum supported Rust version to 1.92, the one pimalaya-config needs under `pim`.
+
 ## [1.0.0] - 2026-11-26
 
 The crate follows pimdir's storage-v1.0.0, sync-v1.0.0 and search-v1.0.0. A store any 0.x release wrote is refused, never migrated: sync it until nothing is pending with the last 0.x binary, then let a 1.x engine create a new one. An index of a draft is rebuilt.

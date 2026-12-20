@@ -12,3 +12,10 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+
+[advisories]
+# chrono is unmaintained, not vulnerable, with no maintained release to
+# move to. io-pim's dates use it, and the family moves its own code to jiff.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, used by io-pim's dates" },
+]
