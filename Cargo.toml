@@ -95,10 +95,10 @@ rustix = { version = "1", default-features = false, features = ["fs", "mm", "pro
 libc = { version = "0.2", default-features = false, optional = true }
 
 [patch.crates-io]
-io-env = { path = "../io-env" }
-io-free = { path = "../io-free" }
-io-fs = { path = "../io-fs" }
-io-notify = { path = "../io-notify" }
-io-pim = { path = "../io-pim" }
-io-process = { path = "../io-process" }
-pimalaya-config = { path = "../config" }
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "coroutine-v2" }

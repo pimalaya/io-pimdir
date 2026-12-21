@@ -491,6 +491,7 @@ dependencies = [
 [[package]]
 name = "io-env"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-env?branch=master#7c166916fed133177a35e763cd3a644a63431d4b"
 dependencies = [
  "io-free",
 ]
@@ -498,10 +499,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#9d148f647e81f9846a3351a60282d9ee69a75654"
 
 [[package]]
 name = "io-fs"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#4fc8fb2c280387ffc8ac1200f156ea664e6a8c41"
 dependencies = [
  "io-free",
 ]
@@ -509,6 +512,7 @@ dependencies = [
 [[package]]
 name = "io-notify"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-notify?branch=master#26bf3c5077d94aba748b9f3aab12fe59d2a7c364"
 dependencies = [
  "io-free",
 ]
@@ -516,6 +520,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#de826dd6e4a183584190e6e768d20ea0c9ede2df"
 dependencies = [
  "chrono",
  "io-free",
@@ -562,6 +567,7 @@ dependencies = [
 [[package]]
 name = "io-process"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-process?branch=master#9e06b5e3452c27e3db572a17e06eabec7e805506"
 dependencies = [
  "io-free",
 ]
@@ -801,6 +807,7 @@ dependencies = [
 [[package]]
 name = "pimalaya-config"
 version = "0.6.0"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#34a32133b2e612f7259f2757c549dab4cca665c6"
 dependencies = [
  "io-env",
  "io-free",
