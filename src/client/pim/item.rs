@@ -24,7 +24,10 @@ use alloc::{
     vec::Vec,
 };
 
+use std::io;
+
 use io_pim::{
+    calendar::{PimEventPerson, PimEventSummary, PimEventTime},
     collection::{
         PimCollection, PimItem, PimItemAdded, PimItemDeleted, PimItemSummary, PimItemUpdated,
         PimItems, PimNote,
@@ -34,7 +37,9 @@ use io_pim::{
 };
 
 use crate::{
+    capability::{CALENDAR_ONLINE_MEETING, PimdirRefusal, PimdirSupport},
     client::{
+        PimdirError,
         pim::{PimdirItemDomain, PimdirPimError, PimdirPimSession, Result, SCAN_BATCH},
         producer::PimdirEnqueued,
         reader::PimdirItem,
@@ -42,7 +47,10 @@ use crate::{
     codec::PimdirAction,
     object::PimdirHash,
     placement::{PimdirFlags, PimdirLinkId},
-    summary::PimdirSummary,
+    summary::{
+        PimdirSummary,
+        calendar::{PimdirEventSummary, online_meeting},
+    },
 };
 
 /// The step of a write the store refused to stage.
@@ -111,7 +119,14 @@ impl PimdirPimSession {
         self.check_collection(domain, collection)?;
 
         let sources = self.reader.collection_sources(collection);
-        if sources.map_err(PimdirPimError::Store)?.is_empty() {
+        let sources = sources.map_err(|err| match domain {
+            PimdirItemDomain::Contact => PimdirPimError::Store(err),
+            PimdirItemDomain::Calendar => {
+                PimdirPimError::store(err, format!("Read the sources of `{collection}`"))
+            }
+        })?;
+
+        if sources.is_empty() {
             let collection = collection.to_string();
             return Err(PimdirPimError::CollectionUnsynced { domain, collection });
         }
@@ -219,13 +234,8 @@ impl PimdirPimSession {
         self.check_collection(domain, collection)?;
 
         let stored = self.find_item(domain, collection, id)?;
-        let contents = match &stored.object {
-            Some(hash) => {
-                let contents = self.blobs.get(hash);
-                contents.map_err(|err| unreadable(domain, collection, id, err))?
-            }
-            None => None,
-        };
+        let contents = self.contents(&stored);
+        let contents = contents.map_err(|err| unreadable(domain, collection, id, err))?;
 
         let Some(contents) = contents else {
             return Err(PimdirPimError::ItemPending {
@@ -236,7 +246,10 @@ impl PimdirPimSession {
         };
 
         Ok(PimItem {
-            id: id.to_string(),
+            id: match domain {
+                PimdirItemDomain::Contact => id.to_string(),
+                PimdirItemDomain::Calendar => stored.seq.to_string(),
+            },
             collection: collection.to_string(),
             etag: stored.object.map(|hash| hash.0),
             contents: Some(contents),
@@ -273,7 +286,9 @@ impl PimdirPimSession {
     /// The id is the item's link id: a queued create has no public one
     /// until the owner applies it. The action states no `hash:` key, which
     /// the store derives from the body it keeps, and reports. A key the
-    /// collection holds or has queued is refused, nothing queued.
+    /// collection holds or has queued is refused, nothing queued, and so is
+    /// an online meeting no source creates
+    /// ([`check_online_meeting`](Self::check_online_meeting)).
     pub fn add_item(
         &self,
         domain: PimdirItemDomain,
@@ -282,6 +297,10 @@ impl PimdirPimSession {
         link_id: PimdirLinkId,
     ) -> Result<PimItemAdded> {
         self.check_writable(domain, collection)?;
+
+        if domain == PimdirItemDomain::Calendar {
+            self.check_online_meeting(collection, None, None, contents)?;
+        }
 
         let stated = Some(link_id).filter(|link_id| !link_id.as_str().starts_with("hash:"));
         let queued = self.stage_item(domain, collection, contents, |hash| PimdirAction::Add {
@@ -310,7 +329,9 @@ impl PimdirPimSession {
     ///
     /// `if_match` gates the write on the version of the item, the queue
     /// folded in, and the action then names that body as the one it
-    /// replaces. No version comes back, the owner giving it.
+    /// replaces. No version comes back, the owner giving it. A calendar item
+    /// newly asking for an online meeting is refused as
+    /// [`Self::add_item`] refuses it.
     pub fn update_item(
         &self,
         domain: PimdirItemDomain,
@@ -323,7 +344,15 @@ impl PimdirPimSession {
 
         let stored = self.find_item(domain, collection, id)?;
         let seq = stored.seq;
+        let current = match domain {
+            PimdirItemDomain::Contact => None,
+            PimdirItemDomain::Calendar => self.contents(&stored).map_err(PimdirPimError::Blob)?,
+        };
         let read = self.check_version(domain, collection, id, stored, if_match)?;
+
+        if domain == PimdirItemDomain::Calendar {
+            self.check_online_meeting(collection, Some(seq), current.as_deref(), contents)?;
+        }
 
         let queued =
             self.stage_item(domain, collection, contents, |hash| PimdirAction::Update {
@@ -343,7 +372,8 @@ impl PimdirPimSession {
     /// a delete, gated by `if_match` as [`Self::update_item`] is.
     ///
     /// It resolves no conflict: the owner parks it on a conflicted item
-    /// rather than delete a body nobody saw.
+    /// rather than delete a body nobody saw. A calendar item whose body
+    /// cannot be read is not deleted.
     pub fn delete_item(
         &self,
         domain: PimdirItemDomain,
@@ -354,6 +384,10 @@ impl PimdirPimSession {
         self.check_writable(domain, collection)?;
 
         let stored = self.find_item(domain, collection, id)?;
+        if domain == PimdirItemDomain::Calendar {
+            self.contents(&stored).map_err(PimdirPimError::Blob)?;
+        }
+
         let action = PimdirAction::Remove {
             seq: stored.seq,
             if_match: self.check_version(domain, collection, id, stored, if_match)?,
@@ -391,6 +425,55 @@ impl PimdirPimSession {
         };
 
         queued.map_err(|err| PimdirPimError::store(err, STAGING))
+    }
+
+    /// Refuses `contents` asking for an online meeting (STORAGE Annex B.1)
+    /// that `current`, the body it replaces, did not ask for, unless a
+    /// source concerned declares `calendar.online-meeting`, in full or in
+    /// part: those syncing `calendar`, or binding its item `seq`.
+    ///
+    /// The store's own gate lets the ask through where the sources declare
+    /// nothing, and nobody would act on it.
+    pub fn check_online_meeting(
+        &self,
+        calendar: &str,
+        seq: Option<i64>,
+        current: Option<&[u8]>,
+        contents: &[u8],
+    ) -> Result<()> {
+        if !online_meeting(contents) || current.is_some_and(online_meeting) {
+            return Ok(());
+        }
+
+        let sources = match seq {
+            Some(seq) => self.reader.item_capabilities(calendar, seq),
+            None => self.reader.capabilities(calendar),
+        };
+        let sources = sources.map_err(|err| {
+            PimdirPimError::store(err, format!("Read the capabilities of `{calendar}`"))
+        })?;
+
+        let mut lacking = Vec::new();
+        for source in &sources {
+            let Some(declared) = &source.declared else {
+                continue;
+            };
+
+            match declared.get(CALENDAR_ONLINE_MEETING) {
+                Some((PimdirSupport::Full | PimdirSupport::Partial, _)) => return Ok(()),
+                _ => lacking.push(source.source.as_str()),
+            }
+        }
+
+        let refusal = PimdirRefusal {
+            capability: CALENDAR_ONLINE_MEETING.to_string(),
+            source: lacking.join(", "),
+            detail: None,
+        };
+        Err(PimdirPimError::store(
+            PimdirError::Unsupported(refusal),
+            STAGING,
+        ))
     }
 
     /// The body `if_match` names, `None` without one, refused unless it is
@@ -434,6 +517,14 @@ impl PimdirPimSession {
         })
     }
 
+    /// The body of `stored`, `None` when it is not local.
+    pub(crate) fn contents(&self, stored: &PimdirItem) -> io::Result<Option<Vec<u8>>> {
+        match &stored.object {
+            Some(hash) => self.blobs.get(hash),
+            None => Ok(None),
+        }
+    }
+
     /// `stored` as io-pim's item, with its contents and version when its
     /// body is local, and what the store keeps of it beside.
     fn stored_item(
@@ -442,34 +533,43 @@ impl PimdirPimSession {
         collection: &str,
         stored: PimdirItem,
     ) -> Result<PimItem> {
-        let id = stored.seq.to_string();
-        let contents = match &stored.object {
-            Some(hash) => {
-                let contents = self.blobs.get(hash);
-                contents.map_err(|err| PimdirPimError::ItemUnreadable {
-                    domain,
-                    text: match domain {
-                        PimdirItemDomain::Contact => String::from("Cannot read the card body"),
-                        PimdirItemDomain::Calendar => {
-                            format!(
-                                "Cannot read the body of item `{id}` in calendar `{collection}`"
-                            )
-                        }
-                    },
-                    cause: Box::new(err),
-                })?
-            }
-            None => None,
-        };
-        let etag = contents.as_ref().and(stored.object);
+        let contents = self.contents(&stored);
+        let contents = contents.map_err(|err| unlisted(domain, collection, &stored, err))?;
+        Ok(item_of(collection, stored, contents))
+    }
+}
 
-        Ok(PimItem {
-            id,
-            collection: collection.to_string(),
-            etag: etag.map(|hash| hash.0),
-            contents,
-            summary: stored.summary.and_then(item_summary),
-        })
+/// `stored` as io-pim's item, `contents` being its body when local, and
+/// what the store keeps of it beside.
+pub(crate) fn item_of(collection: &str, stored: PimdirItem, contents: Option<Vec<u8>>) -> PimItem {
+    let etag = contents.as_ref().and(stored.object);
+
+    PimItem {
+        id: stored.seq.to_string(),
+        collection: collection.to_string(),
+        etag: etag.map(|hash| hash.0),
+        contents,
+        summary: stored.summary.and_then(item_summary),
+    }
+}
+
+/// The failure of a listing of `stored`, whose blob cannot be read.
+pub(crate) fn unlisted(
+    domain: PimdirItemDomain,
+    collection: &str,
+    stored: &PimdirItem,
+    err: io::Error,
+) -> PimdirPimError {
+    PimdirPimError::ItemUnreadable {
+        domain,
+        text: match domain {
+            PimdirItemDomain::Contact => String::from("Cannot read the card body"),
+            PimdirItemDomain::Calendar => {
+                let id = stored.seq;
+                format!("Cannot read the body of item `{id}` in calendar `{collection}`")
+            }
+        },
+        cause: Box::new(err),
     }
 }
 
@@ -482,13 +582,35 @@ fn item_summary(summary: PimdirSummary) -> Option<PimItemSummary> {
             full_name: card.full_name,
             emails: card.emails.into_iter().map(|email| email.address).collect(),
         })),
+        PimdirSummary::Event(event) => Some(PimItemSummary::Event(Box::new(event_summary(event)))),
         _ => None,
+    }
+}
+
+/// What the store keeps of an event as io-pim's summary, one whose
+/// recurrence was not examined read as a lone event.
+fn event_summary(event: PimdirEventSummary) -> PimEventSummary {
+    PimEventSummary {
+        uid: event.uid,
+        summary: event.summary,
+        location: event.location,
+        start: event.dtstart.map(|start| PimEventTime {
+            value: start.value,
+            zone: start.tzid,
+            date: start.date,
+        }),
+        end: event.dtend,
+        recurring: event.recurring.unwrap_or_default(),
+        organizer: event.organizer.map(|organizer| PimEventPerson {
+            email: organizer.address,
+            name: organizer.name,
+        }),
     }
 }
 
 /// The entry of the item `id` that could not be read for `err`, coded as
 /// the failure is, else as an item that cannot be read.
-fn item_error(
+pub(crate) fn item_error(
     domain: PimdirItemDomain,
     id: String,
     err: PimdirPimError,
@@ -501,13 +623,18 @@ fn item_error(
     (Some(id), PimError::originated(code, err))
 }
 
-/// The failure of a read of the item `id` whose blob cannot be read.
+/// The failure of a read of the item `id` whose blob cannot be read, that
+/// of the blob alone for a calendar item.
 fn unreadable(
     domain: PimdirItemDomain,
     collection: &str,
     id: &str,
-    err: std::io::Error,
+    err: io::Error,
 ) -> PimdirPimError {
+    if domain == PimdirItemDomain::Calendar {
+        return PimdirPimError::Blob(err);
+    }
+
     let (item, held) = (domain.item(), domain.collection());
 
     PimdirPimError::ItemUnreadable {

@@ -22,7 +22,7 @@ use crate::{
     client::{
         pim::{
             PimdirItemDomain, PimdirItemErrors, PimdirPimError, PimdirPimSession, Result,
-            item::item_error,
+            item::{item_error, item_of, unlisted},
         },
         search::{
             PimdirIndex, PimdirSearchClock, PimdirSearchCountOutput, PimdirSearchHit,
@@ -67,7 +67,8 @@ pub struct PimdirItemHit {
 impl PimdirPimSession {
     /// The page of the items of `domain` that `query` matches, in
     /// `collection` or in every one of the account, ordered and paged by
-    /// `options`, `check` telling whether a body reads.
+    /// `options`, `settle` telling what the domain makes of an item read,
+    /// given the title it is indexed under.
     ///
     /// The first `skip` pages are walked through the cursor on the one
     /// index opened, their hits never read: past the end, the page holds no
@@ -79,7 +80,7 @@ impl PimdirPimSession {
         collection: Option<&str>,
         options: &PimdirSearchOptions,
         skip: usize,
-        check: fn(&[u8]) -> Result<()>,
+        settle: fn(PimItem, &str) -> Result<PimItem>,
     ) -> Result<PimdirItemPage> {
         let query = self.scoped(domain, query, collection)?;
         let index = self.index()?;
@@ -109,7 +110,7 @@ impl PimdirPimSession {
         for hit in answer.hits {
             let id = hit.seq.to_string();
 
-            match self.item_hit(domain, &index, hit, collection, check) {
+            match self.item_hit(domain, &index, hit, collection, settle) {
                 Ok(hit) => hits.push(hit),
                 Err(err) => errors.push(item_error(domain, id, err)),
             }
@@ -135,6 +136,13 @@ impl PimdirPimSession {
         let query = self.scoped(domain, query, collection)?;
         let count = self.index()?.count(&query, clock);
         count.map_err(|err| PimdirPimError::store(err, "Count in the pimdir index"))
+    }
+
+    /// The zone the index reads floating times in (SEARCH §7), another
+    /// than the one a search reads its days in shifting them.
+    pub fn floating_zone(&self) -> Result<String> {
+        let zone = self.index()?.floating_zone();
+        zone.map_err(|err| PimdirPimError::store(err, "Read the zone of the pimdir index"))
     }
 
     /// Opens the store's search index for queries alone: never created,
@@ -171,14 +179,15 @@ impl PimdirPimSession {
     /// first that does.
     ///
     /// An item gone since the index read it keeps the title it was
-    /// indexed under.
+    /// indexed under, a calendar item its calendar no longer. A calendar
+    /// item states its version even when its blob is gone.
     fn item_hit(
         &self,
         domain: PimdirItemDomain,
         index: &PimdirIndex,
         hit: PimdirSearchHit,
         collection: Option<&str>,
-        check: fn(&[u8]) -> Result<()>,
+        settle: fn(PimItem, &str) -> Result<PimItem>,
     ) -> Result<PimdirItemHit> {
         let mut placements = hit.placements.iter();
         let named = placements.find(|held| Some(held.collection.as_str()) == collection);
@@ -194,26 +203,45 @@ impl PimdirPimSession {
             }));
         };
 
-        let stored = index.reader().get_item(&placement.collection, hit.seq);
-        let stored = stored.map_err(|err| {
-            let noun = domain.item();
-            PimdirPimError::store(err, format!("Cannot read the {noun} from the store"))
+        let collection = placement.collection.as_str();
+        let stored = index.reader().get_item(collection, hit.seq);
+        let stored = stored.map_err(|err| match domain {
+            PimdirItemDomain::Contact => {
+                PimdirPimError::store(err, "Cannot read the card from the store")
+            }
+            PimdirItemDomain::Calendar => {
+                PimdirPimError::store(err, "Read the pimdir store").context(reading(hit.seq))
+            }
         })?;
 
         let item = match stored {
-            Some(stored) => self.stored_item(domain, &placement.collection, stored)?,
+            Some(stored) => {
+                let contents = self.contents(&stored).map_err(|err| match domain {
+                    PimdirItemDomain::Contact => unlisted(domain, collection, &stored, err),
+                    PimdirItemDomain::Calendar => {
+                        PimdirPimError::Blob(err).context(reading(hit.seq))
+                    }
+                })?;
+                let version = stored.object.clone().map(|hash| hash.0);
+                let mut item = item_of(collection, stored, contents);
+                if domain == PimdirItemDomain::Calendar {
+                    item.etag = version;
+                }
+                item
+            }
             None => PimItem {
                 id: hit.seq.to_string(),
-                collection: placement.collection.clone(),
+                collection: match domain {
+                    PimdirItemDomain::Contact => collection.to_string(),
+                    PimdirItemDomain::Calendar => String::new(),
+                },
                 etag: None,
                 contents: None,
-                summary: Some(titled_summary(domain, hit.title)),
+                summary: Some(titled_summary(domain, &hit.title)),
             },
         };
 
-        if let Some(contents) = &item.contents {
-            check(contents)?;
-        }
+        let item = settle(item, &hit.title)?;
 
         Ok(PimdirItemHit {
             item,
@@ -223,16 +251,91 @@ impl PimdirPimSession {
     }
 }
 
+/// The step of a read of the calendar item `seq` that failed.
+fn reading(seq: i64) -> String {
+    format!("Read item `{seq}`")
+}
+
 /// The summary of an item known by its title alone.
-fn titled_summary(domain: PimdirItemDomain, title: String) -> PimItemSummary {
+pub(crate) fn titled_summary(domain: PimdirItemDomain, title: &str) -> PimItemSummary {
     match domain {
         PimdirItemDomain::Contact => PimItemSummary::Card(PimCardSummary {
-            full_name: title,
+            full_name: title.to_string(),
             ..Default::default()
         }),
         PimdirItemDomain::Calendar => PimItemSummary::Event(Box::new(PimEventSummary {
-            summary: title,
+            summary: title.to_string(),
             ..Default::default()
         })),
+    }
+}
+
+#[cfg(all(test, feature = "indexer"))]
+mod tests {
+    use alloc::vec;
+
+    use crate::{
+        client::{
+            PimdirStore,
+            pim::{CALENDAR_KIND, CARD_KIND, PimdirPimConfig},
+            search::PimdirSearchPlacement,
+        },
+        placement::{PimdirFlags, PimdirLevel, PimdirLinkId},
+    };
+
+    use super::*;
+
+    /// A hit read after its item left the store keeps its title, a calendar
+    /// item no calendar.
+    #[test]
+    fn a_hit_gone_from_the_store_keeps_its_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PimdirStore::open(dir.path()).unwrap();
+        let store = store.for_source("dav").unwrap();
+        store.ensure_collection("cal", CALENDAR_KIND).unwrap();
+        store.ensure_collection("book", CARD_KIND).unwrap();
+        drop(store);
+
+        let index = PimdirIndex::open(dir.path()).unwrap();
+        let session = PimdirPimSession::open(&PimdirPimConfig {
+            root: dir.path().to_path_buf(),
+            account: None,
+            producer: "test".into(),
+            outbox: None,
+            copy: false,
+        });
+        let session = session.unwrap();
+
+        let gone = |domain, collection: &str| {
+            let hit = PimdirSearchHit {
+                account: None,
+                seq: 9,
+                kind: String::new(),
+                title: "Gone".into(),
+                sort_key: String::new(),
+                placements: vec![PimdirSearchPlacement {
+                    collection: collection.into(),
+                    link_id: PimdirLinkId::from("gone"),
+                    flags: PimdirFlags::default(),
+                    object: None,
+                    level: PimdirLevel::Meta,
+                    sort_key: String::new(),
+                }],
+                matched: None,
+                snippet: None,
+            };
+            let hit = session.item_hit(domain, &index, hit, None, |item, _| Ok(item));
+            hit.unwrap().item
+        };
+
+        for (domain, held, shown) in [
+            (PimdirItemDomain::Calendar, "cal", ""),
+            (PimdirItemDomain::Contact, "book", "book"),
+        ] {
+            let item = gone(domain, held);
+            assert_eq!((item.id.as_str(), item.collection.as_str()), ("9", shown));
+            assert_eq!(item.summary, Some(titled_summary(domain, "Gone")));
+            assert_eq!(item.contents, None);
+        }
     }
 }

@@ -29,6 +29,9 @@
 //! The capabilities block inside their futures: an async application runs
 //! them on a thread of its own.
 
+#[cfg(feature = "calendar")]
+#[cfg_attr(docsrs, doc(cfg(feature = "calendar")))]
+pub mod calendar;
 #[cfg(feature = "contact")]
 #[cfg_attr(docsrs, doc(cfg(feature = "contact")))]
 pub mod contact;
@@ -94,6 +97,10 @@ const DOMAINS: &[&[(C, PimSupport)]] = &[
     contact::CAPABILITIES,
     #[cfg(all(feature = "contact", feature = "search"))]
     contact::search::CAPABILITIES,
+    #[cfg(feature = "calendar")]
+    calendar::CAPABILITIES,
+    #[cfg(all(feature = "calendar", feature = "search"))]
+    calendar::search::CAPABILITIES,
 ];
 
 /// The rows of every domain compiled, in one list.
@@ -939,6 +946,12 @@ impl PimCapabilities for PimdirPimConfig {
 /// Leaves the capabilities named refused, as io-pim refuses them by
 /// default, so an enum of backends naming a domain takes the config
 /// whatever the features.
+#[cfg(not(all(
+    feature = "mail",
+    feature = "contact",
+    feature = "calendar",
+    feature = "search"
+)))]
 macro_rules! unserved {
     ($($capability:path),* $(,)?) => {
         $(impl<V> $capability for PimdirPimConfig {})*
@@ -982,6 +995,7 @@ unserved! {
     io_pim::contact::PimCardSearch<V>,
 }
 
+#[cfg(not(feature = "calendar"))]
 unserved! {
     io_pim::calendar::PimCalendarCreate<V>,
     io_pim::calendar::PimCalendarDelete<V>,
@@ -991,8 +1005,12 @@ unserved! {
     io_pim::calendar::PimEventDelete<V>,
     io_pim::calendar::PimEventGet<V>,
     io_pim::calendar::PimEventList<V>,
-    io_pim::calendar::PimEventSearch<V>,
     io_pim::calendar::PimEventUpdate<V>,
+}
+
+#[cfg(not(all(feature = "calendar", feature = "search")))]
+unserved! {
+    io_pim::calendar::PimEventSearch<V>,
 }
 
 /// How the store serves a write, per what its sources declare.
@@ -1027,7 +1045,10 @@ fn media_type(domain: PimDomain) -> &'static str {
 /// The accounts holding a collection of `kind`, of any kind without.
 fn accounts_of(reader: &PimdirReader, kind: Option<&str>) -> Result<Vec<Option<String>>> {
     let accounts = reader.accounts_of(kind);
-    accounts.map_err(|err| PimdirPimError::store(err, "List pimdir accounts"))
+    accounts.map_err(|err| match kind {
+        Some(CALENDAR_KIND) => PimdirPimError::store(err, "List pimdir collections"),
+        _ => PimdirPimError::store(err, "List pimdir accounts"),
+    })
 }
 
 /// The names of `accounts`, joined.

@@ -11,7 +11,7 @@ use io_pim::{
         PimCapability as C,
         PimSupport::{self, Full},
     },
-    collection::PimItemHits,
+    collection::{PimItem, PimItemHits},
     contact::{PimCardSearch, PimCardSearchParams, PimCardSearchSort},
     error as pim,
 };
@@ -49,7 +49,7 @@ impl PimdirPimSession {
         options: &PimdirSearchOptions,
         skip: usize,
     ) -> Result<PimdirItemPage> {
-        self.search_items(Contact, query, addressbook, options, skip, check_card)
+        self.search_items(Contact, query, addressbook, options, skip, settle)
     }
 }
 
@@ -100,6 +100,15 @@ impl<V> PimCardSearch<V> for PimdirPimConfig {
             errors: found.errors,
         })
     }
+}
+
+/// The card as it was read, refused when its body reads as no vCard.
+fn settle(item: PimItem, _title: &str) -> Result<PimItem> {
+    if let Some(contents) = &item.contents {
+        check_card(contents)?;
+    }
+
+    Ok(item)
 }
 
 /// Fails unless `contents` read as a vCard: UTF-8, parsed, and opening on

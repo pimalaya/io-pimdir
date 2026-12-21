@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Added
 
 - Added the feature `pim` and, with `mail`, the module `pim`: `pim_search_hit` tells whether a `PimdirMail` is a hit of an io-pim search filter, evaluated with the store's mail matcher, and `pim_search_flags` spells a message's flags as it reads them. It needs no `client`, so a Maildir or mbox binding pulls no SQLite.
-- Added the io-pim backend over a store, `client::pim` (features `client` and `pim`): `PimdirPimConfig`, `PimdirPimSession` and its operations, `PimdirPimError`. Reads go through the reader with the queue overlaid, writes are staged for the owner, and the capabilities block inside their futures. `mail` and `contact` each turn their domain on, `search` the search of cards, and the account is resolved among the collections of the domain called.
+- Added the io-pim backend over a store, `client::pim` (features `client` and `pim`): `PimdirPimConfig`, `PimdirPimSession` and its operations, `PimdirPimError`. Reads go through the reader with the queue overlaid, writes are staged for the owner, and the capabilities block inside their futures. `mail`, `contact` and `calendar` each turn their domain on, `search` the search of cards and events, and the account is resolved among the collections of the domain called.
 
 ### Changed
 

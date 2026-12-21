@@ -70,7 +70,8 @@
 //! evaluates an io-pim search filter on a message with the mail matcher,
 //! for a binding holding raw messages; it needs no SQLite. With `client`,
 //! `client::pim` serves a store as an io-pim backend: its mail with
-//! `mail`, its address books with `contact`, their search with `search`.
+//! `mail`, its address books with `contact`, its calendars with
+//! `calendar`, the search of both with `search`.
 //!
 //! ## Conventions
 //!
