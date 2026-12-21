@@ -39,7 +39,7 @@ use io_pimdir::{
         PimdirError, PimdirStore,
         pim::{
             CARD_KIND, MAIL_KIND, PimdirItemDomain, PimdirPimConfig, PimdirPimError,
-            PimdirPimSession, PimdirStoreLevel,
+            PimdirPimSession, PimdirStoreLevel, SCAN_BATCH,
         },
     },
     codec::PimdirAction,
@@ -109,36 +109,47 @@ fn synced(root: &Path, source: &str, account: Option<&str>, collection: &str, ki
         .unwrap();
 }
 
-/// Writes into `collection` a card whose body was never fetched.
-fn bodiless(root: &Path, collection: &str, body: &[u8]) {
+/// The write of the card `body` at `handle` of `collection`, its body
+/// never fetched.
+fn unfetched(collection: &str, handle: &str, body: &[u8]) -> PimdirWriteOp {
     let derived = contact::derive(body);
-    let handle = format!("{}.vcf", derived.link_id.as_str());
     let flags = PimdirFlags::default();
-    PimdirStore::open(root)
+    PimdirWriteOp::UpsertPlacement(PimdirPlacement {
+        collection: PimdirCollectionId::from(collection),
+        handle: PimdirHandle(handle.into()),
+        link_id: Some(derived.link_id),
+        object: None,
+        level: PimdirLevel::Meta,
+        summary: derived.summary,
+        sort_key: derived.sort_key,
+        flags: flags.clone(),
+        status: PimdirStatus::Clean,
+        conflict_revision: None,
+        server_object_id: None,
+        conflict_object: None,
+        base: Some(PimdirBase {
+            flags,
+            revision: None,
+            object: None,
+        }),
+        origin: None,
+    })
+}
+
+/// Applies `writes` as the `carddav` source.
+fn write(root: &Path, writes: Vec<PimdirWriteOp>) {
+    let mut store = PimdirStore::open(root)
         .unwrap()
         .for_source("carddav")
-        .unwrap()
-        .write(vec![PimdirWriteOp::UpsertPlacement(PimdirPlacement {
-            collection: PimdirCollectionId::from(collection),
-            handle: PimdirHandle(handle),
-            link_id: Some(derived.link_id),
-            object: None,
-            level: PimdirLevel::Meta,
-            summary: derived.summary,
-            sort_key: derived.sort_key,
-            flags: flags.clone(),
-            status: PimdirStatus::Clean,
-            conflict_revision: None,
-            server_object_id: None,
-            conflict_object: None,
-            base: Some(PimdirBase {
-                flags,
-                revision: None,
-                object: None,
-            }),
-            origin: None,
-        })])
         .unwrap();
+    store.write(writes).unwrap();
+}
+
+/// Writes into `collection` a card whose body was never fetched.
+fn bodiless(root: &Path, collection: &str, body: &[u8]) {
+    let link_id = contact::derive(body).link_id;
+    let handle = format!("{}.vcf", link_id.as_str());
+    write(root, vec![unfetched(collection, &handle, body)]);
 }
 
 /// Applies the queue as the store's owner does.
@@ -473,6 +484,98 @@ fn a_page_is_cut_over_the_places_of_the_listing() {
         err.text,
         format!("Cannot read card `{bob}` in address book `book`")
     );
+}
+
+/// Two items of one `UID` are two cards, each under its own id and name:
+/// the `UID` is shown as it is written, never the key the sync minted for
+/// the second.
+#[test]
+fn two_items_sharing_a_uid_are_two_distinct_cards() {
+    let (dir, mut opened) = store();
+    let one = card("shared", "Jane Doe", "EMAIL:jane@example.org\r\n");
+    let two = card("shared", "Jane Doh", "EMAIL:doh@example.org\r\n");
+    let link_ids = [&one, &two].map(|body| contact::derive(body).link_id.0);
+    assert_eq!(link_ids, ["shared", "shared"]);
+
+    let first = unfetched(BOOK, "shared.vcf", &one);
+    let mut second = unfetched(BOOK, "copy.vcf", &two);
+    if let PimdirWriteOp::UpsertPlacement(copy) = &mut second {
+        copy.link_id = copy.link_id.as_ref().map(|key| key.minted(&copy.handle));
+    }
+    write(dir.path(), vec![first, second]);
+
+    let listed = opened.list(0, None).unwrap().items;
+    let shared: Vec<_> = listed
+        .iter()
+        .filter_map(|item| match &item.summary {
+            Some(PimItemSummary::Card(card)) => Some((&item.id, card)),
+            _ => None,
+        })
+        .filter(|(_, card)| card.uid.as_deref() == Some("shared"))
+        .collect();
+    let shown: Vec<_> = shared
+        .iter()
+        .map(|(_, card)| (card.full_name.as_str(), card.emails[0].as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Jane Doe", "jane@example.org"),
+            ("Jane Doh", "doh@example.org")
+        ]
+    );
+    assert_ne!(shared[0].0, shared[1].0);
+}
+
+/// A listing read in batches is the whole read cut, the queue folded in:
+/// a staged update under its new name, a staged removal gone.
+#[test]
+fn a_listing_over_several_batches_is_the_whole_read_cut() {
+    let (dir, mut opened) = store();
+    let first = ["Zoé", "adam", "Émile", "bob", "Bob", "", "carla", "Zoé"];
+    let count = 2 * SCAN_BATCH + 10;
+    let writes = (0..count).map(|index| {
+        let name = format!("{} {index:04}", first[index % first.len()]);
+        let body = card(&format!("u{index}"), name.trim(), "");
+        unfetched(BOOK, &format!("u{index}.vcf"), &body)
+    });
+    write(dir.path(), writes.collect());
+    assert_cut(&mut opened, count + 4);
+
+    let renamed = opened.id_of("adam 0001");
+    opened
+        .update(&renamed, &card("u1", "Renamed", ""), None)
+        .unwrap();
+    let removed = opened.id_of("Bob 0004");
+    opened.delete(&removed, None).unwrap();
+    assert_cut(&mut opened, count + 3);
+
+    let listed = opened.list(0, None).unwrap().items;
+    assert_eq!(opened.id_of("Renamed"), renamed);
+    assert!(listed.iter().all(|item| item.id != removed));
+}
+
+/// Fails unless each page of `book` is the one the `count` items of the
+/// store, read at once, are cut to.
+fn assert_cut(opened: &mut Opened, count: usize) {
+    let whole = opened.session.reader.list_summaries(BOOK, None, 2 * count);
+    let whole: Vec<_> = whole.unwrap().iter().map(|i| i.seq.to_string()).collect();
+    assert_eq!(whole.len(), count);
+
+    let edges = [0, 1, SCAN_BATCH - 1, SCAN_BATCH, SCAN_BATCH + 1, count];
+    for skip in edges {
+        let takes = edges.into_iter().map(Some);
+        for take in takes.chain([None]) {
+            let page = opened.list(skip, take).unwrap();
+            let ids: Vec<_> = page.items.into_iter().map(|item| item.id).collect();
+            let left = whole.iter().skip(skip);
+            let expected: Vec<_> = left.take(take.unwrap_or(count)).cloned().collect();
+            assert_eq!(ids, expected, "{take:?} after {skip}");
+            assert!(page.errors.is_empty(), "{:?}", page.errors);
+            let follows = take.is_some_and(|take| take > 0 && skip + take < count);
+            assert_eq!(page.more, follows, "{take:?} after {skip}");
+        }
+    }
 }
 
 /// What does not exist is named, with what the account holds.

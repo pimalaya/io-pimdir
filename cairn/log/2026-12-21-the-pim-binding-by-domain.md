@@ -15,6 +15,7 @@ The io-pim backend over a store serves the contacts beside the mail. Local, not 
 - **The modules**: `client::pim` keeps the config, the session, the errors, the account and the performers; the mail moved whole to `client::pim::mail` (`PimdirFlagged`, `mail_summary` and the others with it), its behaviour unchanged; `client::pim::item` holds what raw items share, `client::pim::contact` the capabilities of the contacts, a `search` module under each with the feature.
 - **The errors**: `AccountUnknown` and `AccountAmbiguous` became structs naming the accounts held and the domain; the variants of items carry a `PimdirItemDomain`. A duplicate add and a body not local now have their code of io-pim, on the mail too, instead of `backend`; the origin is unchanged.
 - **store_support** leaves a capability the backend refuses as declared: a source declaring `collection.create` does not make an address book creatable.
+- **The notes**: a queued write is `partial`, "queued to sync, refused now if a source lacks it", since the store refuses at once what a source of it declares it does not support, contacts and calendars alike.
 
 ## Kept as it was
 

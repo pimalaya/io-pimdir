@@ -937,8 +937,8 @@ impl<V> PimSessionOpen<V> for PimdirPimConfig {
     }
 }
 
-/// pimdir: reads answered locally, writes queued for the sync engine, which
-/// refuses one no source performs (`unsupported`, `no-performer`).
+/// pimdir: reads answered locally, writes queued for the sync engine, one
+/// no source performs refused at once (`unsupported`, `no-performer`).
 impl PimCapabilities for PimdirPimConfig {
     const CAPABILITIES: &'static [(C, PimSupport)] = &ROWS;
 }

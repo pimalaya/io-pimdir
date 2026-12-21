@@ -43,7 +43,7 @@ use crate::{
 const SYNCED: &str = "the sync writes it: change it on the server";
 
 /// What a queued write leaves to the store.
-const QUEUED: &str = "queued for the next sync, which may refuse it";
+const QUEUED: &str = "queued to sync, refused now if a source lacks it";
 
 /// The rows of the contact capabilities, the search apart.
 pub(crate) const CAPABILITIES: &[(C, PimSupport)] = &[
