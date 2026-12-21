@@ -65,9 +65,12 @@
 //!
 //! ## io-pim
 //!
-//! The `pim` module (feature `pim`, with `mail`) evaluates an io-pim
-//! search filter on a message with the mail matcher, for a binding holding
-//! raw messages; it needs no SQLite.
+//! The feature `pim` carries what io-pim's bindings share, and each domain
+//! feature beside it turns its half on. With `mail`, the `pim` module
+//! evaluates an io-pim search filter on a message with the mail matcher,
+//! for a binding holding raw messages; it needs no SQLite. With `client`,
+//! `client::pim` serves a store as an io-pim backend: its mail with
+//! `mail`, its address books with `contact`, their search with `search`.
 //!
 //! ## Conventions
 //!
@@ -125,8 +128,8 @@ pub mod load;
 pub mod mutate;
 pub mod object;
 pub mod open;
-#[cfg(feature = "pim")]
-#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+#[cfg(all(feature = "pim", feature = "mail"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "pim", feature = "mail"))))]
 pub mod pim;
 pub mod placement;
 pub mod property;
