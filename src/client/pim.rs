@@ -762,7 +762,7 @@ impl PimdirPimSession {
     /// (STORAGE §15.6, Annex B.2), ungated but named in the payload.
     ///
     /// None or several are refused rather than guessed.
-    pub fn undeclared_performer(
+    pub(crate) fn undeclared_performer(
         &self,
         producer: &PimdirProducer,
         collection: &str,

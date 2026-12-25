@@ -102,7 +102,7 @@ impl PimdirPimSession {
     ///
     /// A gate refusal or store failure stages nothing, the failure read by
     /// `context` with the refused id (`None` if none). No action, no write.
-    pub fn enqueue_all(
+    pub(crate) fn enqueue_all(
         &self,
         collection: &str,
         actions: &[(&str, PimdirAction)],
@@ -157,7 +157,7 @@ impl PimdirPimSession {
     ///
     /// A collection's name is not matched: two sources may each hold a
     /// mailbox of one name.
-    pub fn resolve_mailbox_id(&self, mailbox: &str) -> Result<String> {
+    pub(crate) fn resolve_mailbox_id(&self, mailbox: &str) -> Result<String> {
         let collections = self.mail_collections()?;
         if collections.iter().any(|known| known.id == mailbox) {
             return Ok(mailbox.to_string());
@@ -174,7 +174,7 @@ impl PimdirPimSession {
 
     /// The id of the mailbox the store records `role` on, `None` when none
     /// carries it.
-    pub fn role_mailbox_id(&self, role: &PimMailboxRole) -> Result<Option<String>> {
+    pub(crate) fn role_mailbox_id(&self, role: &PimMailboxRole) -> Result<Option<String>> {
         with_role(&self.mail_collections()?, role)
     }
 
@@ -354,7 +354,7 @@ impl PimdirPimSession {
     /// The read is narrowed by date bounds and the unread chip and stops
     /// one hit past the page in the store's order (`PimdirPushdown`); every
     /// clause is still matched in memory.
-    pub fn search_envelopes(
+    pub(crate) fn search_envelopes(
         &self,
         mailbox: &str,
         filter: Option<&PimSearchFilter>,
@@ -489,7 +489,7 @@ impl PimdirPimSession {
     ///
     /// A missing local body or blob file (a purge, GUIDE §14) fails as not
     /// fetched rather than as a data loss, the cue to sync.
-    pub fn get_message(&self, mailbox: &str, id: &str, seen: bool) -> Result<PimMessage> {
+    pub(crate) fn get_message(&self, mailbox: &str, id: &str, seen: bool) -> Result<PimMessage> {
         let collection = self.hub_id(mailbox)?;
         let Some(item) = self.item(&collection, id)? else {
             let text = format!("Message `{id}` not found in `{mailbox}`");
@@ -710,7 +710,12 @@ impl PimdirPimSession {
 
     /// Copies each id from `from` to `to`, staged as `Copy` (a server-side
     /// copy on the next sync, no body re-upload).
-    pub fn copy_messages(&self, from: &str, to: &str, ids: &[&str]) -> Result<PimMessagesDone> {
+    pub(crate) fn copy_messages(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
         self.refile(from, to, ids, |seq, target| PimdirAction::Copy {
             seq,
             to: target,
@@ -915,7 +920,7 @@ impl PimdirPimSession {
     /// An unknown id is an item error; one batch (STORAGE §15.1) stages
     /// nothing on a refusal. The remove resolves no conflict (§15.3): the
     /// owner parks it on a conflicted message, the backend deciding none.
-    pub fn delete_messages(&self, mailbox: &str, ids: &[&str]) -> Result<PimMessagesDone> {
+    pub(crate) fn delete_messages(&self, mailbox: &str, ids: &[&str]) -> Result<PimMessagesDone> {
         let collection = self.hub_id(mailbox)?;
         let (found, errors) = self.found(&collection, ids)?;
         let actions: Vec<_> = found
@@ -1596,7 +1601,7 @@ pub fn mail_summary(summary: Option<&PimdirSummary>) -> Option<&PimdirMailSummar
 
 /// Whether two flags are one: the same IANA keyword, else the same keyword
 /// spelled in any case.
-pub fn same_flag(a: &PimFlag, b: &PimFlag) -> bool {
+pub(crate) fn same_flag(a: &PimFlag, b: &PimFlag) -> bool {
     match (a.iana, b.iana) {
         (Some(a), Some(b)) => a == b,
         (None, None) => a.raw.eq_ignore_ascii_case(&b.raw),
