@@ -4,14 +4,19 @@
 
 #![cfg(feature = "client")]
 
-use std::path::Path;
+use std::{path::Path, pin::pin};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::{PimdirDropReason, PimdirWriteOp},
     collection::{PimdirCheckpoint, PimdirCollectionId},
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
+    coroutine::{PimdirStoreOutput, PimdirStoreSeam, PimdirStoreYield, PimdirWritten},
     load::PimdirLoadSelection,
-    mutate::{PimdirMutate, PimdirMutation},
+    mutate::{PimdirMutateParams, PimdirMutation, pimdir_mutate},
     object::{PimdirHash, PimdirObject},
     placement::{
         PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirOrigin,
@@ -23,32 +28,32 @@ use io_pimdir::{
     summary::{PimdirSummary, mail::PimdirMailSummary},
 };
 
-/// Runs a `PimdirMutate` against the store to completion, the same
+/// Runs a `pimdir_mutate` against the store to completion, the same
 /// load/write pump a client runs, so a test exercises the real staged
 /// mutation path end to end.
 fn run_mutation(store: &mut PimdirSourceStore, collection: &str, mutation: PimdirMutation) {
-    let mut coroutine = PimdirMutate::new(collection.to_string(), mutation);
-    let mut arg: Option<PimdirArg> = None;
+    let params = PimdirMutateParams::new(collection, mutation);
+    let mutate = pin!(pimdir_mutate(Io::<PimdirStoreSeam>::new(), params));
+    let mut pump = Pump::<PimdirStoreSeam, _, _>::new(mutate, ReadBufferNone::default());
     loop {
-        match coroutine.resume(arg.take()) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                collection,
-                selection,
-            }) => {
-                arg = Some(PimdirArg::Load(
-                    store.load(&collection, &selection).unwrap(),
-                ));
-            }
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => {
-                store.write(ops).unwrap();
-                arg = Some(PimdirArg::Write);
-            }
-            PimdirCoroutineState::Yielded(other) => panic!("unexpected yield: {other:?}"),
-            PimdirCoroutineState::Complete(result) => {
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(result) => {
                 result.unwrap();
                 return;
             }
-        }
+        };
+        answer.reply(match request {
+            PimdirStoreYield::Load(params) => {
+                PimdirStoreOutput::Load(store.load(&params.collection, &params.selection).unwrap())
+            }
+            PimdirStoreYield::Write(ops) => {
+                store.write(ops).unwrap();
+                PimdirStoreOutput::Write(PimdirWritten::default())
+            }
+            PimdirStoreYield::Lookup(links) => panic!("unexpected lookup of {links:?}"),
+            PimdirStoreYield::Verify(hashes) => panic!("unexpected verification of {hashes:?}"),
+        });
     }
 }
 

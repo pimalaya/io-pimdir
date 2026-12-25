@@ -35,12 +35,16 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::io::Io;
 use log::{debug, trace};
 
 use crate::{
     change::{PimdirDropReason, PimdirWriteOp},
     collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCursor, PimdirScope},
-    coroutine::*,
+    coroutine::{
+        PimdirListingError, PimdirRemoteIo, PimdirStoreIo, batch_write, collection_enumerate,
+        collection_load,
+    },
     load::PimdirLoadSelection,
     object::PimdirHash,
     placement::{
@@ -49,9 +53,10 @@ use crate::{
     },
     remote::{
         PimdirEnumerate, PimdirEnumerated, PimdirFetchedBody, PimdirListing, PimdirRemoteItem,
+        PimdirRemoteSnapshot,
     },
     summary::{self, PimdirSummary},
-    sync::{PimdirParked, PimdirSync, PimdirSyncEvent},
+    sync::{PimdirParked, PimdirSyncEvent, SyncRun},
 };
 
 /// What a rekey did.
@@ -77,8 +82,89 @@ pub struct PimdirRekeyReport {
     pub events: Vec<PimdirSyncEvent>,
 }
 
-/// I/O-free REKEY coroutine.
-pub struct PimdirRekey {
+/// Rebuilds `collection` onto its new handles (SYNC §8).
+///
+/// It asks the store for the collection, the remote for a round over it
+/// whole whatever the scope, every page read before the one write: the old
+/// handles being void, it is the one listing whose absence covers every
+/// member. A rejected cursor lists it again from the start.
+///
+/// `accept_absences` tells the caller confirmed the absences the listing
+/// may leave: one leaving more than half of at least 20 based bindings
+/// with no member, or any of them when it names no member or is capped, is
+/// then written, where it parks otherwise. Per run, never stored.
+pub async fn pimdir_rekey<V: PimdirStoreIo + PimdirRemoteIo>(
+    io: Io<V>,
+    collection: PimdirCollectionId,
+    accept_absences: bool,
+) -> Result<PimdirRekeyReport, PimdirListingError> {
+    debug!("rekey collection {}", collection.as_str());
+
+    debug!("load local state from storage");
+    let loaded = collection_load(io, &collection, PimdirLoadSelection::All).await;
+    let mut run = RekeyRun::new(collection, accept_absences);
+    run.old = loaded.placements;
+    run.offered = loaded.offered.into_iter().collect();
+
+    debug!("enumerate the new handle space in full");
+    trace!("loaded {} old placements", run.old.len());
+    let mut cursor = None;
+    loop {
+        let request = PimdirEnumerate {
+            listing: PimdirListing::Round {
+                cursor: cursor.take(),
+                band: false,
+            },
+            scope: PimdirScope::unbounded(),
+        };
+        let page = match collection_enumerate(io, &run.collection, request).await {
+            PimdirEnumerated::Page(page) => page,
+            PimdirEnumerated::CursorRejected => {
+                debug!("cursor rejected, list the new handle space again");
+                run.forget();
+                continue;
+            }
+            PimdirEnumerated::HeadRejected | PimdirEnumerated::NoHead => {
+                return Err(PimdirListingError::Unexpected);
+            }
+        };
+
+        cursor = run.take_page(page)?;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let writes = match run.settle() {
+        Ok(writes) => writes,
+        Err(parked) => {
+            debug!(
+                "{} of {} bound members absent, park the rekey",
+                parked.absent, parked.bound,
+            );
+            return Ok(PimdirRekeyReport {
+                parked: Some(parked),
+                ..Default::default()
+            });
+        }
+    };
+
+    let written = batch_write(io, writes).await;
+    let mut report = run.report;
+    for (handle, link_id) in written.overruled {
+        report
+            .events
+            .push(PimdirSyncEvent::Overruled { handle, link_id });
+    }
+    debug!(
+        "rekey done: {} carried, {} pulled, {} pending dropped",
+        report.rekeyed, report.pulled, report.dropped,
+    );
+    Ok(report)
+}
+
+/// The state of one rekey.
+struct RekeyRun {
     collection: PimdirCollectionId,
     old: Vec<PimdirPlacement>,
     items: Vec<PimdirRemoteItem>,
@@ -94,15 +180,10 @@ pub struct PimdirRekey {
     /// they are written rather than parked (SYNC §8).
     accept_absences: bool,
     report: PimdirRekeyReport,
-    state: State,
 }
 
-impl PimdirRekey {
-    /// Creates a coroutine rebuilding `collection` onto its new handles.
-    pub fn new(collection: impl Into<PimdirCollectionId>) -> Self {
-        let collection = collection.into();
-        debug!("rekey collection {}", collection.as_str());
-
+impl RekeyRun {
+    fn new(collection: PimdirCollectionId, accept_absences: bool) -> Self {
         Self {
             collection,
             old: Vec::new(),
@@ -111,42 +192,107 @@ impl PimdirRekey {
             resolved: BTreeMap::new(),
             offered: BTreeSet::new(),
             capped: false,
-            accept_absences: false,
+            accept_absences,
             report: PimdirRekeyReport::default(),
-            state: State::Start,
         }
     }
 
-    /// Tells the coroutine the caller confirmed the absences its listing
-    /// may leave (SYNC §8): a listing leaving more than half of at least
-    /// 20 based bindings with no member, or any of them when it names no
-    /// member or is capped, is then written, where it parks by default.
-    /// Per run, never stored.
-    pub fn accept_absences(mut self, accept: bool) -> Self {
-        self.accept_absences = accept;
-        self
+    /// Forgets the pages listed so far, the listing starting again.
+    fn forget(&mut self) {
+        self.items.clear();
+        self.resolved.clear();
+        self.checkpoint = None;
+        self.capped = false;
     }
 
-    /// Asks for the next page of the new spine, from `cursor`.
+    /// Takes a page in, answering the cursor of the next one, `None` past
+    /// the last.
     ///
-    /// A round over the whole collection whatever the scope (SYNC §8):
-    /// the old handles being void, it is the one listing whose absence
-    /// covers every member, every page read before the batch is written.
-    fn enumerate(
+    /// The checkpoint is the last one a page hands: the first page's where
+    /// the source gives it up front, the last one's for Graph. A cap is the
+    /// collection's, stated on every page of its rounds (SYNC §4), so one
+    /// page stating it is enough.
+    fn take_page(
         &mut self,
-        cursor: Option<PimdirCursor>,
-    ) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        self.state = State::Enumerating;
-        PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate {
-            collection: self.collection.clone(),
-            request: PimdirEnumerate {
-                listing: PimdirListing::Round {
-                    cursor,
-                    band: false,
+        page: PimdirRemoteSnapshot,
+    ) -> Result<Option<PimdirCursor>, PimdirListingError> {
+        if !page.complete {
+            debug!("a listing that is not a round answered the rekey, refuse it");
+            return Err(PimdirListingError::Incomplete);
+        }
+        if !page.last && page.cursor.is_none() {
+            debug!("round page neither last nor cursored, refuse it");
+            return Err(PimdirListingError::Unresumable);
+        }
+
+        if page.checkpoint.is_some() {
+            self.checkpoint = page.checkpoint;
+        }
+        self.capped |= page.capped;
+        for item in page.items {
+            if self.resolved.contains_key(&item.handle) {
+                trace!("a repeated handle keeps its first entry");
+                continue;
+            }
+            self.resolved.insert(
+                item.handle.clone(),
+                Resolved {
+                    link_id: item.meta.link_id.clone(),
+                    summary: item.meta.summary.clone(),
+                    sort_key: item.meta.sort_key.clone(),
+                    revision: item.revision.clone(),
                 },
-                scope: PimdirScope::unbounded(),
-            },
-        })
+            );
+            self.items.push(item);
+        }
+
+        Ok(page.cursor.filter(|_| !page.last))
+    }
+
+    /// Rebuilds the collection, or parks it over the absences the listing
+    /// leaves (SYNC §8).
+    ///
+    /// A based binding the rebuild drops `Deleted` resolved to no member; a
+    /// listing leaving most of them, or naming no member at all, is read as
+    /// truncated until the caller confirms it. A capped one proves no
+    /// absence, and an old handle names nothing in the new space: any based
+    /// binding no member resolved to parks it, dropped or re-staged.
+    fn settle(&mut self) -> Result<Vec<PimdirWriteOp>, PimdirParked> {
+        trace!("resolved {} link ids", self.resolved.len());
+        let based: BTreeSet<PimdirHandle> = self
+            .old
+            .iter()
+            .filter(|p| p.base.is_some() && !p.delivered())
+            .map(|p| p.handle.clone())
+            .collect();
+        let named = !self.items.is_empty();
+        let (writes, unresolved) = self.rebuild();
+
+        let absent = writes
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    PimdirWriteOp::DropPlacement {
+                        handle,
+                        reason: PimdirDropReason::Deleted,
+                        ..
+                    } if based.contains(handle)
+                )
+            })
+            .count();
+        let accepted = self.accept_absences;
+        let parked = match self.capped {
+            true => (unresolved > 0 && !accepted).then_some(PimdirParked {
+                absent: unresolved,
+                bound: based.len(),
+            }),
+            false => PimdirParked::guard(absent, based.len(), named, accepted),
+        };
+        match parked {
+            Some(parked) => Err(parked),
+            None => Ok(writes),
+        }
     }
 
     /// Builds the write batch, carrying old placements over by link id.
@@ -495,7 +641,7 @@ impl PimdirRekey {
         if offered {
             create.flags = PimdirFlags::merge(&PimdirFlags::Unknown, &create.flags, &item.flags);
         }
-        let mut landed = PimdirSync::land(create, item, offered, &mut |body| store(writes, body));
+        let mut landed = SyncRun::land(create, item, offered, &mut |body| store(writes, body));
         landed.server_object_id = item.meta.server_object_id.clone();
         landed
     }
@@ -728,184 +874,12 @@ fn store(writes: &mut Vec<PimdirWriteOp>, body: PimdirFetchedBody) -> PimdirHash
     hash
 }
 
-impl PimdirCoroutine for PimdirRekey {
-    type Yield = PimdirYield;
-    type Return = Result<PimdirRekeyReport, PimdirArgError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<PimdirArg>,
-    ) -> PimdirCoroutineState<Self::Yield, Self::Return> {
-        match (&self.state, arg) {
-            (State::Start, None) => {
-                debug!("load local state from storage");
-                self.state = State::Loading;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                    collection: self.collection.clone(),
-                    selection: PimdirLoadSelection::All,
-                })
-            }
-
-            (State::Loading, Some(PimdirArg::Load(loaded))) => {
-                self.old = loaded.placements;
-                self.offered = loaded.offered.into_iter().collect();
-
-                debug!("enumerate the new handle space in full");
-                trace!("loaded {} old placements", self.old.len());
-                self.enumerate(None)
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::CursorRejected))) => {
-                debug!("cursor rejected, list the new handle space again");
-                self.items.clear();
-                self.resolved.clear();
-                self.checkpoint = None;
-                self.capped = false;
-                self.enumerate(None)
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page))))
-                if !page.complete =>
-            {
-                debug!("a listing that is not a round answered the rekey, refuse it");
-                self.state = State::Done;
-                PimdirCoroutineState::Complete(Err(PimdirArgError::IncompleteListing))
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page))))
-                if !page.last && page.cursor.is_none() =>
-            {
-                debug!("round page neither last nor cursored, refuse it");
-                self.state = State::Done;
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage))
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page)))) => {
-                // NOTE: the checkpoint is the one a page hands, the first
-                // where the source gives it up front, the last for Graph.
-                if page.checkpoint.is_some() {
-                    self.checkpoint = page.checkpoint;
-                }
-                // NOTE: a cap is the collection's, stated on every page of
-                // its rounds (SYNC §4): one page stating it is enough.
-                self.capped |= page.capped;
-                for item in page.items {
-                    if self.resolved.contains_key(&item.handle) {
-                        trace!("a repeated handle keeps its first entry");
-                        continue;
-                    }
-                    self.resolved.insert(
-                        item.handle.clone(),
-                        Resolved {
-                            link_id: item.meta.link_id.clone(),
-                            summary: item.meta.summary.clone(),
-                            sort_key: item.meta.sort_key.clone(),
-                            revision: item.revision.clone(),
-                        },
-                    );
-                    self.items.push(item);
-                }
-
-                match page.cursor.filter(|_| !page.last) {
-                    Some(cursor) => self.enumerate(Some(cursor)),
-                    None => {
-                        trace!("resolved {} link ids", self.resolved.len());
-                        let based: BTreeSet<PimdirHandle> = self
-                            .old
-                            .iter()
-                            .filter(|p| p.base.is_some() && !p.delivered())
-                            .map(|p| p.handle.clone())
-                            .collect();
-                        let named = !self.items.is_empty();
-                        let (writes, unresolved) = self.rebuild();
-
-                        // NOTE: a based binding the rebuild drops `Deleted`
-                        // resolved to no member; a listing leaving most of
-                        // them, or naming no member at all, is read as
-                        // truncated until the caller confirms it, and
-                        // nothing is written (SYNC §8).
-                        let absent = writes
-                            .iter()
-                            .filter(|op| {
-                                matches!(
-                                    op,
-                                    PimdirWriteOp::DropPlacement {
-                                        handle,
-                                        reason: PimdirDropReason::Deleted,
-                                        ..
-                                    } if based.contains(handle)
-                                )
-                            })
-                            .count();
-                        // NOTE: a capped listing proves no absence, and an
-                        // old handle names nothing in the new space: any
-                        // based binding no member resolved to parks it,
-                        // dropped or re-staged (SYNC §8).
-                        let accepted = self.accept_absences;
-                        let parked = match self.capped {
-                            true => (unresolved > 0 && !accepted).then_some(PimdirParked {
-                                absent: unresolved,
-                                bound: based.len(),
-                            }),
-                            false => PimdirParked::guard(absent, based.len(), named, accepted),
-                        };
-                        if let Some(parked) = parked {
-                            debug!(
-                                "{} of {} bound members absent, park the rekey",
-                                parked.absent, parked.bound,
-                            );
-                            self.state = State::Done;
-                            return PimdirCoroutineState::Complete(Ok(PimdirRekeyReport {
-                                parked: Some(parked),
-                                ..Default::default()
-                            }));
-                        }
-
-                        self.state = State::Writing;
-                        PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes))
-                    }
-                }
-            }
-
-            (State::Writing, Some(arg @ (PimdirArg::Write | PimdirArg::Written(_)))) => {
-                if let PimdirArg::Written(written) = arg {
-                    for (handle, link_id) in written.overruled {
-                        self.report
-                            .events
-                            .push(PimdirSyncEvent::Overruled { handle, link_id });
-                    }
-                }
-                debug!(
-                    "rekey done: {} carried, {} pulled, {} pending dropped",
-                    self.report.rekeyed, self.report.pulled, self.report.dropped,
-                );
-                self.state = State::Done;
-                PimdirCoroutineState::Complete(Ok(mem::take(&mut self.report)))
-            }
-
-            (State::Done, _) | (_, Some(_)) => {
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg))
-            }
-            (_, None) => PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)),
-        }
-    }
-}
-
 /// What a listed member's meta resolved for one new handle.
 struct Resolved {
     link_id: PimdirLinkId,
     summary: Option<PimdirSummary>,
     sort_key: PimdirSortKey,
     revision: Option<String>,
-}
-
-/// What the coroutine is doing while it waits for the caller.
-enum State {
-    Start,
-    Loading,
-    Enumerating,
-    Writing,
-    Done,
 }
 
 #[cfg(test)]
@@ -918,7 +892,18 @@ mod tests {
         placement::PimdirOrigin,
         rekey::*,
         remote::{PimdirFetchedItem, PimdirRemoteMeta, PimdirRemoteSnapshot},
+        stepped::{Answer, Ask, Step, Stepped},
     };
+
+    type Rekey = Stepped<'static, Result<PimdirRekeyReport, PimdirListingError>>;
+
+    fn stepped(collection: &str) -> Rekey {
+        stepped_accepting(collection, false)
+    }
+
+    fn stepped_accepting(collection: &str, accept_absences: bool) -> Rekey {
+        Stepped::new(|io| pimdir_rekey(io, collection.into(), accept_absences))
+    }
 
     /// An old-spine placement, synced clean at base `flags`.
     fn synced(handle: &str, link: &str, flags: &[&str]) -> PimdirPlacement {
@@ -1001,9 +986,9 @@ mod tests {
         metas: Vec<PimdirFetchedItem>,
     ) -> (Vec<PimdirWriteOp>, PimdirRekeyReport) {
         crate::testlog::init();
-        let mut rekey = PimdirRekey::new("inbox");
+        let mut rekey = stepped("inbox");
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: old,
             ..Default::default()
         })));
@@ -1012,14 +997,13 @@ mod tests {
             listed(items, metas),
             Some(PimdirCheckpoint(b"v2".to_vec())),
         );
-        let writes =
-            match rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(snapshot)))) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(w)) => w,
-                state => panic!("expected write, got {state:?}"),
-            };
+        let writes = match rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(snapshot)))) {
+            Step::Ask(Ask::Write(w)) => w,
+            state => panic!("expected write, got {state:?}"),
+        };
 
-        let report = match rekey.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match rekey.resume(Some(Answer::Write)) {
+            Step::Done(Ok(report)) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         (writes, report)
@@ -1254,10 +1238,10 @@ mod tests {
             listed(vec![item(handle, &[])], vec![fetched(handle, link)]).remove(0)
         };
 
-        let mut rekey = PimdirRekey::new("inbox");
+        let mut rekey = stepped("inbox");
         let _ = rekey.resume(None);
         let mut requests = Vec::new();
-        let mut state = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let mut state = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: old,
             ..Default::default()
         })));
@@ -1281,12 +1265,12 @@ mod tests {
         ];
         let writes = loop {
             match state {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+                Step::Ask(Ask::Enumerate { request, .. }) => {
                     assert_eq!(request.scope, PimdirScope::unbounded());
                     requests.push(request.cursor().cloned());
-                    state = rekey.resume(Some(PimdirArg::Enumerate(answers.remove(0))));
+                    state = rekey.resume(Some(Answer::Enumerate(answers.remove(0))));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => break writes,
+                Step::Ask(Ask::Write(writes)) => break writes,
                 state => panic!("expected enumerate or write, got {state:?}"),
             }
         };
@@ -1305,17 +1289,15 @@ mod tests {
 
     /// Answers a rekey over two old placements with `page`, returning how
     /// it completed.
-    fn answer(
-        page: PimdirRemoteSnapshot,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirRekeyReport, PimdirArgError>> {
+    fn answer(page: PimdirRemoteSnapshot) -> Step<Result<PimdirRekeyReport, PimdirListingError>> {
         crate::testlog::init();
-        let mut rekey = PimdirRekey::new("inbox");
+        let mut rekey = stepped("inbox");
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: vec![synced("0", "m0", &[]), synced("1", "m1", &[])],
             ..Default::default()
         })));
-        rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page))))
+        rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(page))))
     }
 
     /// A page neither last nor carrying a cursor is refused rather than
@@ -1336,7 +1318,7 @@ mod tests {
         };
 
         match answer(page) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage)) => {}
+            Step::Done(Err(PimdirListingError::Unresumable)) => {}
             state => panic!("expected UnresumablePage, got {state:?}"),
         }
     }
@@ -1352,7 +1334,7 @@ mod tests {
         );
 
         match answer(page) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::IncompleteListing)) => {}
+            Step::Done(Err(PimdirListingError::Incomplete)) => {}
             state => panic!("expected IncompleteListing, got {state:?}"),
         }
     }
@@ -1429,37 +1411,6 @@ mod tests {
             )),
             "the placeholder is not spine, it stays: {writes:?}",
         );
-    }
-
-    #[test]
-    fn missing_arg_errors() {
-        let mut rekey = PimdirRekey::new("inbox");
-        let _ = rekey.resume(None);
-        match rekey.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)) => {}
-            state => panic!("expected MissingArg, got {state:?}"),
-        }
-    }
-
-    /// An empty report would pass for a run that did nothing.
-    #[test]
-    fn a_completed_rekey_does_not_resume() {
-        let mut rekey = PimdirRekey::new("inbox");
-        let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded::default())));
-        let _ = rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(
-            PimdirRemoteSnapshot::round(Vec::new(), Some(PimdirCheckpoint(b"v2".to_vec()))),
-        ))));
-        let _ = rekey.resume(Some(PimdirArg::Write));
-
-        match rekey.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-        match rekey.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
     }
 
     /// A revision-carrying member of the old spine, synced clean at `r1`.
@@ -1601,16 +1552,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unexpected_arg_errors() {
-        let mut rekey = PimdirRekey::new("inbox");
-        let _ = rekey.resume(None);
-        match rekey.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-    }
-
     /// A minted key is a key: the rebuild reads nothing into its shape.
     #[test]
     fn a_minted_key_is_carried_over_a_handle_space_change() {
@@ -1744,16 +1685,16 @@ mod tests {
         let old = || vec![synced("7", "m1", &[]), synced("8", "m2", &[])];
         let empty = PimdirRemoteSnapshot::round(Vec::new(), Some(PimdirCheckpoint(b"v2".to_vec())));
 
-        let mut rekey = PimdirRekey::new("inbox");
+        let mut rekey = stepped("inbox");
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: old(),
             ..Default::default()
         })));
-        match rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(
+        match rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(
             empty.clone(),
         )))) {
-            PimdirCoroutineState::Complete(Ok(report)) => assert_eq!(
+            Step::Done(Ok(report)) => assert_eq!(
                 report.parked,
                 Some(PimdirParked {
                     absent: 2,
@@ -1764,14 +1705,14 @@ mod tests {
             state => panic!("expected a parked rekey, got {state:?}"),
         }
 
-        let mut rekey = PimdirRekey::new("inbox").accept_absences(true);
+        let mut rekey = stepped_accepting("inbox", true);
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: old(),
             ..Default::default()
         })));
-        match rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(empty)))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => assert_eq!(
+        match rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(empty)))) {
+            Step::Ask(Ask::Write(writes)) => assert_eq!(
                 writes
                     .iter()
                     .filter(|op| matches!(
@@ -1811,11 +1752,11 @@ mod tests {
         links: &[&str],
         capped: bool,
         accept: bool,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirRekeyReport, PimdirArgError>> {
+    ) -> Step<Result<PimdirRekeyReport, PimdirListingError>> {
         crate::testlog::init();
-        let mut rekey = PimdirRekey::new("inbox").accept_absences(accept);
+        let mut rekey = stepped_accepting("inbox", accept);
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: old,
             ..Default::default()
         })));
@@ -1823,15 +1764,15 @@ mod tests {
         let members = links.iter().map(|link| renumbered(link)).collect();
         let mut page = PimdirRemoteSnapshot::round(members, Some(PimdirCheckpoint(b"v2".to_vec())));
         page.capped = capped;
-        rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page))))
+        rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(page))))
     }
 
     /// The batch a rekey asks to write, as the old handles it drops.
     fn drops(
-        state: PimdirCoroutineState<PimdirYield, Result<PimdirRekeyReport, PimdirArgError>>,
+        state: Step<Result<PimdirRekeyReport, PimdirListingError>>,
     ) -> Vec<(String, PimdirDropReason)> {
         let writes = match state {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => writes,
+            Step::Ask(Ask::Write(writes)) => writes,
             state => panic!("expected the rebuild's write, got {state:?}"),
         };
         writes
@@ -1845,11 +1786,9 @@ mod tests {
             .collect()
     }
 
-    fn parked(
-        state: PimdirCoroutineState<PimdirYield, Result<PimdirRekeyReport, PimdirArgError>>,
-    ) -> PimdirRekeyReport {
+    fn parked(state: Step<Result<PimdirRekeyReport, PimdirListingError>>) -> PimdirRekeyReport {
         match state {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+            Step::Done(Ok(report)) => report,
             state => panic!("expected a parked rekey, got {state:?}"),
         }
     }
@@ -1952,9 +1891,9 @@ mod tests {
     #[test]
     fn a_cap_stated_on_any_page_caps_the_rekey() {
         crate::testlog::init();
-        let mut rekey = PimdirRekey::new("inbox");
+        let mut rekey = stepped("inbox");
         let _ = rekey.resume(None);
-        let _ = rekey.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = rekey.resume(Some(Answer::Load(PimdirLoaded {
             placements: three(),
             ..Default::default()
         })));
@@ -1965,9 +1904,9 @@ mod tests {
             Some(PimdirCheckpoint(b"v2".to_vec())),
         );
         first.capped = true;
-        let _ = rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(first))));
+        let _ = rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(first))));
         let last = PimdirRemoteSnapshot::page(vec![renumbered("m2")], None, None);
-        let report = parked(rekey.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(last)))));
+        let report = parked(rekey.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(last)))));
 
         assert_eq!(
             report.parked,

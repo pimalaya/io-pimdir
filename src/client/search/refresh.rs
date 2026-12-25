@@ -1,11 +1,12 @@
 //! # Refresh over SQLite
 //!
-//! The canonical consumer of [`PimdirIndexRefresh`]: every yield answered
-//! and every op written through the canonical statements of SEARCH.md and
-//! STORAGE.md (with the crate's own beside them), on index.db with the
-//! store attached as `store`, inside the run's one transaction.
+//! The canonical consumer of [`pimdir_index_refresh`]: every request
+//! answered and every op written through the canonical statements of
+//! SEARCH.md and STORAGE.md (with the crate's own beside them), on
+//! index.db with the store attached as `store`, inside the run's one
+//! transaction.
 //!
-//! [`PimdirIndexRefresh`]: crate::search::refresh::PimdirIndexRefresh
+//! [`pimdir_index_refresh`]: crate::search::refresh::pimdir_index_refresh
 
 use core::cell::RefCell;
 
@@ -29,11 +30,11 @@ use crate::{
     object::PimdirHash,
     placement::PimdirLinkId,
     search::refresh::{
-        PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHorizon,
-        PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow, PimdirIndexMeta,
-        PimdirIndexObject, PimdirIndexOp, PimdirIndexPlacement, PimdirIndexPresence,
-        PimdirIndexRefreshArg, PimdirIndexRefreshYield, PimdirIndexSummary, PimdirIndexText,
-        PimdirIndexThreadRow,
+        PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHeld,
+        PimdirIndexHorizon, PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow,
+        PimdirIndexMeta, PimdirIndexObject, PimdirIndexOp, PimdirIndexOutput, PimdirIndexPlacement,
+        PimdirIndexPresence, PimdirIndexSummary, PimdirIndexText, PimdirIndexThreadRow,
+        PimdirIndexYield,
     },
     sql::{self, search},
 };
@@ -48,37 +49,30 @@ pub(crate) struct Statements<'a> {
 }
 
 impl Statements<'_> {
-    /// Answers one yield, writing a [`Writes`] yield's ops in order, their
+    /// Answers one request, writing a [`Write`]'s ops in order, their
     /// full-text rows last ([`TextWrite`]), then whether each public id a
     /// placement was put or dropped for is split (`split_forget`,
     /// `split_mark`, SEARCH §4). A body that cannot be read is answered as a
     /// gone one (SEARCH §4).
     ///
-    /// [`Writes`]: PimdirIndexRefreshYield::Writes
+    /// [`Write`]: PimdirIndexYield::Write
     pub(crate) fn answer(
         &self,
-        want: PimdirIndexRefreshYield,
-    ) -> Result<PimdirIndexRefreshArg, PimdirError> {
+        request: PimdirIndexYield,
+    ) -> Result<PimdirIndexOutput<'static>, PimdirError> {
         let tx = self.tx;
-        let arg = match want {
-            PimdirIndexRefreshYield::WantsIndexState => {
-                PimdirIndexRefreshArg::IndexState(self.meta()?)
-            }
-            PimdirIndexRefreshYield::WantsReexpand {
-                old,
-                new,
-                tzdb_version,
-                floating_zone,
-            } => PimdirIndexRefreshArg::Reexpand(rows(
+        let output = match request {
+            PimdirIndexYield::Meta(()) => PimdirIndexOutput::Meta(self.meta()?),
+            PimdirIndexYield::Reexpand(params) => PimdirIndexOutput::Reexpand(rows(
                 tx,
                 search::ITEMS_TO_REEXPAND,
                 named_params! {
-                    ":old_start": old.start,
-                    ":old_end": old.end,
-                    ":new_start": new.start,
-                    ":new_end": new.end,
-                    ":tzdb_version": tzdb_version,
-                    ":floating_zone": floating_zone,
+                    ":old_start": params.old.start,
+                    ":old_end": params.old.end,
+                    ":new_start": params.new.start,
+                    ":new_end": params.new.end,
+                    ":tzdb_version": params.tzdb_version,
+                    ":floating_zone": params.floating_zone,
                 },
                 |r| {
                     Ok(PimdirIndexKey {
@@ -87,35 +81,30 @@ impl Statements<'_> {
                     })
                 },
             )?),
-            PimdirIndexRefreshYield::WantsFeed { since, limit } => {
-                PimdirIndexRefreshArg::Feed(self.feed(
-                    search::LOAD_CHANGED_ITEMS,
-                    named_params! { ":since": since, ":limit": limit as i64 },
-                )?)
+            PimdirIndexYield::Feed(params) => PimdirIndexOutput::Feed(self.feed(
+                search::LOAD_CHANGED_ITEMS,
+                named_params! { ":since": params.since, ":limit": params.limit as i64 },
+            )?),
+            PimdirIndexYield::Missing(()) => {
+                PimdirIndexOutput::Missing(self.feed(search::LOAD_MISSING_ITEMS, &[])?)
             }
-            PimdirIndexRefreshYield::WantsMissing => {
-                PimdirIndexRefreshArg::Feed(self.feed(search::LOAD_MISSING_ITEMS, &[])?)
-            }
-            PimdirIndexRefreshYield::WantsHeld {
-                placements,
-                objects,
-            } => {
+            PimdirIndexYield::Held(params) => {
                 let mut held = Vec::new();
-                for key in placements {
+                for key in params.placements {
                     held.extend(self.placement(&key.collection, key.seq)?);
                 }
                 let mut indexed = BTreeSet::new();
-                for hash in objects {
+                for hash in params.objects {
                     if self.object(&hash)?.is_some() {
                         indexed.insert(hash);
                     }
                 }
-                PimdirIndexRefreshArg::Held {
+                PimdirIndexOutput::Held(PimdirIndexHeld {
                     placements: held,
                     objects: indexed,
-                }
+                })
             }
-            PimdirIndexRefreshYield::WantsBodies { hashes } => {
+            PimdirIndexYield::Bodies(hashes) => {
                 let mut bodies = BTreeMap::new();
                 for hash in hashes {
                     match self.blobs.get(&hash) {
@@ -126,9 +115,9 @@ impl Statements<'_> {
                         Err(err) => debug!("cannot read body {}: {err}", hash.0),
                     }
                 }
-                PimdirIndexRefreshArg::Bodies(bodies)
+                PimdirIndexOutput::Bodies(bodies)
             }
-            PimdirIndexRefreshYield::WantsSummaries { placements } => {
+            PimdirIndexYield::Summaries(placements) => {
                 let mut kinds: BTreeMap<String, String> = BTreeMap::new();
                 let mut found = BTreeMap::new();
                 for key in placements {
@@ -148,17 +137,17 @@ impl Statements<'_> {
                     let read = PimdirIndexSummary { summary, addresses };
                     found.insert(key, read);
                 }
-                PimdirIndexRefreshArg::Summaries(found)
+                PimdirIndexOutput::Summaries(found)
             }
-            PimdirIndexRefreshYield::WantsMessages { link_ids } => {
+            PimdirIndexYield::Messages(link_ids) => {
                 let mut read = BTreeMap::new();
                 for link_id in link_ids {
                     let message = self.message(&link_id)?;
                     read.insert(link_id, message);
                 }
-                PimdirIndexRefreshArg::Messages(read)
+                PimdirIndexOutput::Messages(read)
             }
-            PimdirIndexRefreshYield::WantsThreadRows { threads } => {
+            PimdirIndexYield::Threads(threads) => {
                 let mut read = Vec::new();
                 for thread in threads {
                     read.extend(rows(
@@ -174,9 +163,9 @@ impl Statements<'_> {
                         },
                     )?);
                 }
-                PimdirIndexRefreshArg::ThreadRows(read)
+                PimdirIndexOutput::Threads(read)
             }
-            PimdirIndexRefreshYield::WantsGone => {
+            PimdirIndexYield::Gone(()) => {
                 let placements = rows(tx, search::PLACEMENTS_GONE, [], |r| {
                     Ok(PimdirIndexGonePlacement {
                         collection: r.get(0)?,
@@ -186,12 +175,12 @@ impl Statements<'_> {
                     })
                 })?;
                 let objects = rows(tx, search::OBJECTS_GONE, [], |r| Ok(PimdirHash(r.get(0)?)))?;
-                PimdirIndexRefreshArg::Gone(PimdirIndexGone {
+                PimdirIndexOutput::Gone(PimdirIndexGone {
                     placements,
                     objects,
                 })
             }
-            PimdirIndexRefreshYield::Writes(ops) => {
+            PimdirIndexYield::Write(ops) => {
                 let mut texts = Vec::new();
                 let mut placed = BTreeSet::new();
                 for op in ops {
@@ -212,10 +201,10 @@ impl Statements<'_> {
                     tx.execute_cached(search::SPLIT_FORGET, key)?;
                     tx.execute_cached(search::SPLIT_MARK, key)?;
                 }
-                PimdirIndexRefreshArg::Written
+                PimdirIndexOutput::Write(())
             }
         };
-        Ok(arg)
+        Ok(output)
     }
 
     /// The index's `index_meta` with the store's change cursor.
@@ -585,7 +574,7 @@ impl Statements<'_> {
         Ok(())
     }
 
-    /// Writes the full-text rows a yield's ops held back, in their order.
+    /// Writes the full-text rows a write's ops held back, in their order.
     fn write_texts(&self, texts: Vec<TextWrite>) -> Result<(), PimdirError> {
         let tx = self.tx;
         for write in texts {
@@ -647,7 +636,7 @@ impl Statements<'_> {
 }
 
 /// One write to a full-text table, held back until the other ops of its
-/// yield are written.
+/// write are applied.
 ///
 /// A statement that may abort after changing a row, which the foreign
 /// keys make of most writes here, opens a statement savepoint, and FTS5

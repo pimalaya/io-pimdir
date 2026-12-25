@@ -19,19 +19,21 @@
 use core::{error, fmt};
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::String,
     vec,
     vec::Vec,
 };
 
+use io_free::io::Io;
 use log::{debug, trace};
 
 use crate::{
     change::{PimdirDropReason, PimdirWriteOp},
     collection::PimdirCollectionId,
-    coroutine::*,
-    load::PimdirLoadSelection,
+    coroutine::{PimdirStoreIo, batch_write, collection_load},
+    load::{PimdirLoadSelection, PimdirLoaded},
     object::{PimdirHash, PimdirObject},
     placement::{
         PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirOrigin,
@@ -352,8 +354,6 @@ pub enum PimdirMutateError {
     /// A `Copy` or a `Move` names a target no source syncs, where no
     /// pending create can be staged (SYNC §7).
     Unsynced(String),
-    /// The caller broke the coroutine contract.
-    Arg(PimdirArgError),
 }
 
 impl PimdirMutateError {
@@ -375,7 +375,6 @@ impl PimdirMutateError {
     /// | `create-not-delivered` | [`NotDelivered`](Self::NotDelivered) |
     /// | `move-in-place` | [`MoveInPlace`](Self::MoveInPlace) |
     /// | `target-unsynced` | [`Unsynced`](Self::Unsynced) |
-    /// | `coroutine-arg` | [`Arg`](Self::Arg) |
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownHandle(_) => "handle-unknown",
@@ -389,7 +388,6 @@ impl PimdirMutateError {
             Self::NotDelivered(_) => "create-not-delivered",
             Self::MoveInPlace(_) => "move-in-place",
             Self::Unsynced(_) => "target-unsynced",
-            Self::Arg(_) => "coroutine-arg",
         }
     }
 }
@@ -476,25 +474,11 @@ impl fmt::Display for PimdirMutateError {
                     None => String::from("none stated"),
                 },
             ),
-            Self::Arg(err) => write!(f, "{err}"),
         }
     }
 }
 
-impl error::Error for PimdirMutateError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match self {
-            Self::Arg(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<PimdirArgError> for PimdirMutateError {
-    fn from(err: PimdirArgError) -> Self {
-        Self::Arg(err)
-    }
-}
+impl error::Error for PimdirMutateError {}
 
 /// Object names joined by commas, an unread body as `an unread body`.
 pub(crate) fn names<'a>(bodies: impl Iterator<Item = Option<&'a PimdirHash>>) -> String {
@@ -559,13 +543,103 @@ pub(crate) fn revived(mut tombstone: PimdirPlacement, from: &PimdirPlacement) ->
     tombstone
 }
 
-/// I/O-free MUTATE coroutine.
-pub struct PimdirMutate {
+/// What a mutation runs on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirMutateParams {
+    /// The collection edited.
+    pub collection: PimdirCollectionId,
+    /// The edit.
+    pub mutation: PimdirMutation,
+    /// Whether the run's source syncs the target of a copy or a move,
+    /// `false` by default (SYNC §7): the create is then the run's own, its
+    /// origin the copied placement. Otherwise it carries no origin, and
+    /// the host answers the target's loads and applies its writes as the
+    /// source syncing it that an `add` there runs as (STORAGE §15.2).
+    pub syncs_target: bool,
+    /// Whether any source syncs the target, holding a binding or a
+    /// checkpoint there, `true` by default: a copy or a move into a
+    /// collection none syncs is refused, staging nothing
+    /// ([`PimdirMutateError::Unsynced`], SYNC §7).
+    pub target_synced: bool,
+}
+
+impl PimdirMutateParams {
+    /// The params applying `mutation` to `collection`, its target synced
+    /// by another source than the run's.
+    pub fn new(collection: impl Into<PimdirCollectionId>, mutation: PimdirMutation) -> Self {
+        Self {
+            collection: collection.into(),
+            mutation,
+            syncs_target: false,
+            target_synced: true,
+        }
+    }
+}
+
+/// Applies one local edit, staged for the next sync to push (SYNC §7).
+///
+/// It asks the store alone: the collection edited, then, for a staged
+/// create, what its target holds of the keys the create may take, and the
+/// one write.
+pub async fn pimdir_mutate<V: PimdirStoreIo>(
+    io: Io<V>,
+    params: PimdirMutateParams,
+) -> Result<PimdirMutateReport, PimdirMutateError> {
+    debug!("mutate collection {}", params.collection.as_str());
+    let mut run = MutateRun::new(params);
+
+    debug!("load target item from storage");
+    let selection = run.mutation.selection();
+    let loaded = collection_load(io, &run.collection, selection).await;
+
+    let ops = match run.stage(loaded)? {
+        Staged::Ops(ops) => ops,
+        Staged::Create(source, mut links) => loop {
+            let selection = PimdirLoadSelection::Links(links);
+            let loaded = collection_load(io, run.target(), selection).await;
+            let key = run.claim(&source, loaded);
+            if !run.asked.insert(key.clone()) {
+                break run.writes(*source, Some(key));
+            }
+            debug!(
+                "read what {} holds of {}",
+                run.target().as_str(),
+                key.as_str()
+            );
+            links = vec![key];
+        },
+    };
+
+    debug!("stage local change, {} write(s)", ops.len());
+    trace!("writes: {ops:?}");
+    let written = batch_write(io, ops).await;
+
+    debug!("local change written");
+    let mut report = PimdirMutateReport::default();
+    if let PimdirMutation::Abandon { handle } = run.mutation {
+        report.events.push(PimdirSyncEvent::Abandoned(handle));
+    }
+    for (handle, link_id) in written.overruled {
+        report
+            .events
+            .push(PimdirSyncEvent::Overruled { handle, link_id });
+    }
+    Ok(report)
+}
+
+/// What the collection's load leads to.
+enum Staged {
+    /// The writes, nothing else to read.
+    Ops(Vec<PimdirWriteOp>),
+    /// A create whose target is read first: its source, or an add's own
+    /// create, and the keys to read there.
+    Create(Box<PimdirPlacement>, Vec<PimdirLinkId>),
+}
+
+/// The state of one mutation.
+struct MutateRun {
     collection: PimdirCollectionId,
     mutation: PimdirMutation,
-    /// The source of a staged create, or an add's own create, held while
-    /// the target's keys are read.
-    source: Option<PimdirPlacement>,
     /// The keys whose holders in the target were read.
     asked: BTreeSet<PimdirLinkId>,
     /// The keys a live placement of the target holds, of those read, or a
@@ -582,46 +656,227 @@ pub struct PimdirMutate {
     /// Whether the edited placement's item is conflicted, which a
     /// resolution settles (SYNC §7).
     item_conflicted: bool,
-    state: State,
 }
 
-impl PimdirMutate {
-    /// Creates a coroutine that applies `mutation` to `collection`.
-    pub fn new(collection: impl Into<PimdirCollectionId>, mutation: PimdirMutation) -> Self {
-        let collection = collection.into();
-        debug!("mutate collection {}", collection.as_str());
-
+impl MutateRun {
+    fn new(params: PimdirMutateParams) -> Self {
         Self {
-            collection,
-            mutation,
-            source: None,
+            collection: params.collection,
+            mutation: params.mutation,
             asked: BTreeSet::new(),
             held: BTreeSet::new(),
             revivable: BTreeMap::new(),
-            syncs_target: false,
-            target_synced: true,
+            syncs_target: params.syncs_target,
+            target_synced: params.target_synced,
             item_conflicted: false,
-            state: State::Start,
         }
     }
 
-    /// Whether the run's source syncs the target, `false` by default
-    /// (SYNC §7): the create is then the run's own, its origin the copied
-    /// placement. Otherwise it carries no origin, and the runner answers
-    /// the target's loads and applies its writes as the source syncing
-    /// it that an `add` there runs as (STORAGE §15.2).
-    pub fn syncs_target(mut self, syncs: bool) -> Self {
-        self.syncs_target = syncs;
-        self
+    /// Where the create is staged: a copy's or a move's target, else the
+    /// collection an add names.
+    fn target(&self) -> &PimdirCollectionId {
+        self.mutation.create_target().unwrap_or(&self.collection)
     }
 
-    /// Whether any source syncs the target, holding a binding or a
-    /// checkpoint there, `true` by default: a copy or a move into a
-    /// collection none syncs is refused, staging nothing
-    /// ([`PimdirMutateError::Unsynced`], SYNC §7).
-    pub fn target_synced(mut self, synced: bool) -> Self {
-        self.target_synced = synced;
-        self
+    /// Decides the edit over what the collection holds.
+    fn stage(&mut self, loaded: PimdirLoaded) -> Result<Staged, PimdirMutateError> {
+        match &self.mutation {
+            PimdirMutation::Add { link_id, body, .. } => {
+                if link_id.as_str().starts_with("hash:") && *link_id != summary::hash_key(body) {
+                    return Err(PimdirMutateError::HashKeyMismatch(link_id.0.clone()));
+                }
+                let link_id = link_id.clone();
+                self.stage_add(link_id, loaded.placements)
+            }
+            _ => self.stage_edit(loaded),
+        }
+    }
+
+    /// Stages an add under `link_id`, unless a live placement holds it.
+    ///
+    /// A tombstone of the same message holding the key is revived; one of
+    /// another message keeps it, and the add reads the key minted beside
+    /// it (STORAGE §9).
+    fn stage_add(
+        &mut self,
+        link_id: PimdirLinkId,
+        placements: Vec<PimdirPlacement>,
+    ) -> Result<Staged, PimdirMutateError> {
+        let holds = |p: &PimdirPlacement| p.link_id.as_ref() == Some(&link_id);
+        if placements
+            .iter()
+            .any(|p| p.status != PimdirStatus::Tombstone && holds(p))
+        {
+            return Err(PimdirMutateError::LinkExists(link_id.0.clone()));
+        }
+        let tombstone = placements
+            .into_iter()
+            .find(|p| p.status == PimdirStatus::Tombstone && holds(p));
+
+        let mut ops = self.create_writes(None);
+        let create = ops
+            .iter_mut()
+            .find_map(|op| match op {
+                PimdirWriteOp::UpsertPlacement(create) => Some(create),
+                _ => None,
+            })
+            .expect("the create an add stages");
+        let Some(tombstone) = tombstone else {
+            return Ok(Staged::Ops(ops));
+        };
+        if summary::same_message(tombstone.summary.as_ref(), create.summary.as_ref()) {
+            *create = revived(tombstone, create);
+            return Ok(Staged::Ops(ops));
+        }
+
+        self.held.insert(link_id.clone());
+        self.asked.insert(link_id.clone());
+        let key = link_id.claim(&link_id.provisional(), |key| self.held.contains(key));
+        self.asked.insert(key.clone());
+        debug!("read what the collection holds of {}", key.as_str());
+        Ok(Staged::Create(Box::new(create.clone()), vec![key]))
+    }
+
+    /// Stages an edit of the placement the mutation names.
+    ///
+    /// A copy or a move reads its target first, for the source's key and
+    /// for the one a second copy there would mint over the provisional
+    /// handle the bare key takes (STORAGE §9).
+    fn stage_edit(&mut self, loaded: PimdirLoaded) -> Result<Staged, PimdirMutateError> {
+        let handle = self
+            .mutation
+            .handle()
+            .expect("non-Add mutation has a handle")
+            .clone();
+        let placement = loaded.placements.into_iter().find(|p| p.handle == handle);
+        let Some(placement) = placement else {
+            return Err(PimdirMutateError::UnknownHandle(handle.0));
+        };
+        self.refuse(&placement, &loaded.conflicted)?;
+
+        let (Some(target), Some(hint)) = (self.mutation.create_target(), placement.link_id.clone())
+        else {
+            return Ok(Staged::Ops(self.writes(placement, None)));
+        };
+        if !self.target_synced {
+            return Err(PimdirMutateError::Unsynced(target.as_str().into()));
+        }
+        let copyable = placement.base.is_some() && self.syncs_target;
+        if placement.object.is_none() && !copyable {
+            return Err(PimdirMutateError::Undeliverable(handle.0));
+        }
+
+        debug!("read what {} holds of that identity", target.as_str());
+        let links = vec![hint.clone(), hint.minted(&hint.provisional())];
+        self.asked.extend(links.iter().cloned());
+        Ok(Staged::Create(Box::new(placement), links))
+    }
+
+    /// Refuses an edit `placement` cannot take (SYNC §7), in this order:
+    ///
+    /// - any on a placement nothing names;
+    /// - an abandon of anything but a delivered create, a pending one
+    ///   being withdrawn and a listed member removed;
+    /// - a flag change stating the set it read, over an unknown one;
+    /// - an edit or a remove made over a body another write replaced;
+    /// - one meeting a conflict its resolution does not name, a move
+    ///   stating none. An item projected `Conflict` with neither a binding
+    ///   conflict nor a body stated in `conflicted` reads as one nobody
+    ///   has read, never as none;
+    /// - a move into the collection the item is in.
+    fn refuse(
+        &mut self,
+        placement: &PimdirPlacement,
+        conflicted: &[(PimdirHandle, Option<PimdirHash>)],
+    ) -> Result<(), PimdirMutateError> {
+        let handle = &placement.handle;
+        if placement.link_id.is_none() {
+            return Err(PimdirMutateError::Unnamed(handle.as_str().into()));
+        }
+        if let PimdirMutation::Abandon { .. } = &self.mutation
+            && !placement.delivered()
+        {
+            return Err(PimdirMutateError::NotDelivered(handle.as_str().into()));
+        }
+        if let PimdirMutation::SetFlags { flags, base, .. } = &self.mutation
+            && let Some(base) = base
+            && placement.flags.changed(base, flags).is_none()
+        {
+            return Err(PimdirMutateError::UnknownFlags(handle.as_str().into()));
+        }
+        if let PimdirMutation::Edit {
+            if_match: Some(read),
+            ..
+        }
+        | PimdirMutation::Remove {
+            if_match: Some(read),
+            ..
+        } = &self.mutation
+            && placement.object.as_ref() != Some(read)
+        {
+            return Err(PimdirMutateError::Replaced {
+                handle: handle.as_str().into(),
+                read: read.clone(),
+                held: placement.object.clone(),
+            });
+        }
+
+        let stated = match &self.mutation {
+            PimdirMutation::Edit {
+                overrule: false,
+                resolves,
+                ..
+            }
+            | PimdirMutation::Remove { resolves, .. } => Some(resolves.as_ref()),
+            PimdirMutation::Move { .. } => Some(None),
+            _ => None,
+        };
+        if let Some(resolves) = stated {
+            let item = conflicted
+                .iter()
+                .find(|(conflicted, _)| conflicted == handle)
+                .map(|(_, body)| body.clone())
+                .or_else(|| {
+                    let projected = placement.status == PimdirStatus::Conflict
+                        && placement.conflict_revision.is_none();
+                    projected.then_some(None)
+                });
+            self.item_conflicted = item.is_some();
+            let met = conflicts_met(placement, item);
+            if !resolved(&met, resolves) {
+                return Err(PimdirMutateError::Unresolved {
+                    handle: handle.as_str().into(),
+                    met,
+                    resolves: resolves.cloned(),
+                });
+            }
+        }
+
+        if let PimdirMutation::Move { target, .. } = &self.mutation
+            && *target == self.collection
+        {
+            return Err(PimdirMutateError::MoveInPlace(handle.as_str().into()));
+        }
+        Ok(())
+    }
+
+    /// The key the create of `source` takes in its target, given the
+    /// holders `loaded` names there.
+    fn claim(&mut self, source: &PimdirPlacement, loaded: PimdirLoaded) -> PimdirLinkId {
+        for placement in loaded.placements {
+            let Some(key) = placement.link_id.clone() else {
+                continue;
+            };
+            let agrees = summary::same_message(placement.summary.as_ref(), source.summary.as_ref());
+            if placement.status == PimdirStatus::Tombstone && agrees {
+                self.revivable.insert(key, placement);
+            } else {
+                self.held.insert(key);
+            }
+        }
+
+        let hint = source.link_id.as_ref().expect("a linked source");
+        hint.claim(&hint.provisional(), |key| self.held.contains(key))
     }
 
     /// Stages the writes for the loaded `source` placement.
@@ -895,289 +1150,6 @@ impl PimdirMutate {
     }
 }
 
-impl PimdirCoroutine for PimdirMutate {
-    type Yield = PimdirYield;
-    type Return = Result<PimdirMutateReport, PimdirMutateError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<PimdirArg>,
-    ) -> PimdirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Start, None) => {
-                debug!("load target item from storage");
-                self.state = State::Loading;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                    collection: self.collection.clone(),
-                    selection: self.mutation.selection(),
-                })
-            }
-            (State::Loading, Some(PimdirArg::Load(loaded))) => {
-                let ops = if let PimdirMutation::Add { link_id, body, .. } = &self.mutation {
-                    if link_id.as_str().starts_with("hash:") && *link_id != summary::hash_key(body)
-                    {
-                        let err = PimdirMutateError::HashKeyMismatch(link_id.0.clone());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    let collides = loaded.placements.iter().any(|p| {
-                        p.status != PimdirStatus::Tombstone && p.link_id.as_ref() == Some(link_id)
-                    });
-                    if collides {
-                        let err = PimdirMutateError::LinkExists(link_id.0.clone());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    let tombstone = loaded.placements.into_iter().find(|p| {
-                        p.status == PimdirStatus::Tombstone && p.link_id.as_ref() == Some(link_id)
-                    });
-                    let mut ops = self.create_writes(None);
-                    let create = ops
-                        .iter_mut()
-                        .find_map(|op| match op {
-                            PimdirWriteOp::UpsertPlacement(create) => Some(create),
-                            _ => None,
-                        })
-                        .expect("the create an add stages");
-                    match tombstone {
-                        None => {}
-                        Some(tombstone)
-                            if summary::same_message(
-                                tombstone.summary.as_ref(),
-                                create.summary.as_ref(),
-                            ) =>
-                        {
-                            *create = revived(tombstone, create);
-                        }
-                        Some(_) => {
-                            self.held.insert(link_id.clone());
-                            self.asked.insert(link_id.clone());
-                            let key = link_id
-                                .claim(&link_id.provisional(), |key| self.held.contains(key));
-                            self.asked.insert(key.clone());
-                            self.source = Some(create.clone());
-                            self.state = State::LoadingTarget;
-                            debug!("read what the collection holds of {}", key.as_str());
-                            return PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                                collection: self.collection.clone(),
-                                selection: PimdirLoadSelection::Links(vec![key]),
-                            });
-                        }
-                    }
-                    ops
-                } else {
-                    let handle = self
-                        .mutation
-                        .handle()
-                        .expect("non-Add mutation has a handle");
-                    let Some(placement) =
-                        loaded.placements.into_iter().find(|p| &p.handle == handle)
-                    else {
-                        let err = PimdirMutateError::UnknownHandle(handle.as_str().into());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    };
-                    if placement.link_id.is_none() {
-                        let err = PimdirMutateError::Unnamed(handle.as_str().into());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    // NOTE: only a delivered create is given up (SYNC §7): a
-                    // pending one is withdrawn, a listed member removed.
-                    if let PimdirMutation::Abandon { .. } = &self.mutation
-                        && !placement.delivered()
-                    {
-                        let err = PimdirMutateError::NotDelivered(handle.as_str().into());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    // NOTE: a change stating the set it read has no set to
-                    // change over an unknown one (SYNC §7).
-                    if let PimdirMutation::SetFlags { flags, base, .. } = &self.mutation
-                        && let Some(base) = base
-                        && placement.flags.changed(base, flags).is_none()
-                    {
-                        let err = PimdirMutateError::UnknownFlags(handle.as_str().into());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    // NOTE: another write replaced the body this edit or
-                    // this remove was made over since its producer read it
-                    // (SYNC §7).
-                    if let PimdirMutation::Edit {
-                        if_match: Some(read),
-                        ..
-                    }
-                    | PimdirMutation::Remove {
-                        if_match: Some(read),
-                        ..
-                    } = &self.mutation
-                        && placement.object.as_ref() != Some(read)
-                    {
-                        let err = PimdirMutateError::Replaced {
-                            handle: handle.as_str().into(),
-                            read: read.clone(),
-                            held: placement.object.clone(),
-                        };
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-                    // NOTE: a conflict is settled by an overrule or by a
-                    // person's resolution naming it, an edit's or a
-                    // remove's (SYNC §7). A move states none, so it is
-                    // refused over any conflict it meets. A storage
-                    // stating no item conflict for a placement it projects
-                    // `Conflict` with no binding conflict reads as one
-                    // nobody has read, never as none.
-                    let stated = match &self.mutation {
-                        PimdirMutation::Edit {
-                            overrule: false,
-                            resolves,
-                            ..
-                        }
-                        | PimdirMutation::Remove { resolves, .. } => Some(resolves.as_ref()),
-                        PimdirMutation::Move { .. } => Some(None),
-                        _ => None,
-                    };
-                    if let Some(resolves) = stated {
-                        let item = loaded
-                            .conflicted
-                            .iter()
-                            .find(|(conflicted, _)| conflicted == handle)
-                            .map(|(_, body)| body.clone())
-                            .or_else(|| {
-                                let projected = placement.status == PimdirStatus::Conflict
-                                    && placement.conflict_revision.is_none();
-                                projected.then_some(None)
-                            });
-                        self.item_conflicted = item.is_some();
-                        let met = conflicts_met(&placement, item);
-                        if !resolved(&met, resolves) {
-                            let err = PimdirMutateError::Unresolved {
-                                handle: handle.as_str().into(),
-                                met,
-                                resolves: resolves.cloned(),
-                            };
-                            return PimdirCoroutineState::Complete(Err(err));
-                        }
-                    }
-
-                    if let PimdirMutation::Move { target, .. } = &self.mutation
-                        && *target == self.collection
-                    {
-                        let err = PimdirMutateError::MoveInPlace(handle.as_str().into());
-                        return PimdirCoroutineState::Complete(Err(err));
-                    }
-
-                    if let Some(target) = self.mutation.create_target()
-                        && let Some(hint) = placement.link_id.clone()
-                    {
-                        if !self.target_synced {
-                            let err = PimdirMutateError::Unsynced(target.as_str().into());
-                            return PimdirCoroutineState::Complete(Err(err));
-                        }
-                        let copyable = placement.base.is_some() && self.syncs_target;
-                        if placement.object.is_none() && !copyable {
-                            let err = PimdirMutateError::Undeliverable(handle.as_str().into());
-                            return PimdirCoroutineState::Complete(Err(err));
-                        }
-
-                        let collection = target.clone();
-                        // NOTE: a second copy in the target mints over the
-                        // provisional handle the bare key would take, so
-                        // that key is read too (STORAGE §9).
-                        let links = vec![hint.clone(), hint.minted(&hint.provisional())];
-                        self.asked.extend(links.iter().cloned());
-                        let selection = PimdirLoadSelection::Links(links);
-
-                        debug!("read what {} holds of that identity", collection.as_str());
-                        self.source = Some(placement);
-                        self.state = State::LoadingTarget;
-                        return PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                            collection,
-                            selection,
-                        });
-                    }
-
-                    self.writes(placement, None)
-                };
-
-                debug!("stage local change, {} write(s)", ops.len());
-                trace!("writes: {ops:?}");
-
-                self.state = State::Writing;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops))
-            }
-            (State::LoadingTarget, Some(PimdirArg::Load(loaded))) => {
-                let source = self.source.take().expect("the source of a staged create");
-                let hint = source.link_id.clone().expect("a linked source");
-                for placement in loaded.placements {
-                    let Some(key) = placement.link_id.clone() else {
-                        continue;
-                    };
-                    let agrees =
-                        summary::same_message(placement.summary.as_ref(), source.summary.as_ref());
-                    if placement.status == PimdirStatus::Tombstone && agrees {
-                        self.revivable.insert(key, placement);
-                    } else {
-                        self.held.insert(key);
-                    }
-                }
-
-                let key = hint.claim(&hint.provisional(), |key| self.held.contains(key));
-                if self.asked.insert(key.clone()) {
-                    let collection = self
-                        .mutation
-                        .create_target()
-                        .unwrap_or(&self.collection)
-                        .clone();
-                    debug!(
-                        "read what {} holds of {}",
-                        collection.as_str(),
-                        key.as_str()
-                    );
-                    self.source = Some(source);
-                    return PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                        collection,
-                        selection: PimdirLoadSelection::Links(vec![key]),
-                    });
-                }
-                let ops = self.writes(source, Some(key));
-
-                debug!("stage local change, {} write(s)", ops.len());
-                trace!("writes: {ops:?}");
-
-                self.state = State::Writing;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops))
-            }
-            (State::Writing, Some(arg @ (PimdirArg::Write | PimdirArg::Written(_)))) => {
-                debug!("local change written");
-                let mut report = PimdirMutateReport::default();
-                if let PimdirMutation::Abandon { handle } = &self.mutation {
-                    report
-                        .events
-                        .push(PimdirSyncEvent::Abandoned(handle.clone()));
-                }
-                if let PimdirArg::Written(written) = arg {
-                    for (handle, link_id) in written.overruled {
-                        report
-                            .events
-                            .push(PimdirSyncEvent::Overruled { handle, link_id });
-                    }
-                }
-                self.state = State::Done;
-                PimdirCoroutineState::Complete(Ok(report))
-            }
-            (State::Done, _) | (_, Some(_)) => {
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg.into()))
-            }
-            (_, None) => PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg.into())),
-        }
-    }
-}
-
-/// What the coroutine is doing while it waits for the caller.
-enum State {
-    Start,
-    Loading,
-    LoadingTarget,
-    Writing,
-    Done,
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{string::ToString, vec};
@@ -1187,7 +1159,18 @@ mod tests {
         mutate::*,
         object::PimdirHash,
         placement::{PimdirBase, PimdirLevel, PimdirStatus},
+        stepped::{Answer, Ask, Step, Stepped},
     };
+
+    type Mutate = Stepped<'static, Result<PimdirMutateReport, PimdirMutateError>>;
+
+    fn stepped(collection: &str, mutation: PimdirMutation) -> Mutate {
+        stepped_on(PimdirMutateParams::new(collection, mutation))
+    }
+
+    fn stepped_on(params: PimdirMutateParams) -> Mutate {
+        Stepped::new(|io| pimdir_mutate(io, params))
+    }
 
     fn loaded(handle: &str) -> PimdirLoaded {
         crate::testlog::init();
@@ -1224,12 +1207,12 @@ mod tests {
             flags: PimdirFlags::from_iter(["seen"]),
             base: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -1247,16 +1230,16 @@ mod tests {
             flags: PimdirFlags::from_iter(["seen"]),
             base: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
         loaded.placements[0].status = PimdirStatus::Conflict;
         loaded.placements[0].conflict_revision = Some("r2".into());
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -1274,16 +1257,16 @@ mod tests {
             flags: PimdirFlags::from_iter(["seen"]),
             base: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
         loaded.placements[0].status = PimdirStatus::Created;
         loaded.placements[0].base = None;
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -1299,12 +1282,12 @@ mod tests {
             if_match: None,
             resolves: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -1323,16 +1306,16 @@ mod tests {
             if_match: None,
             resolves: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
         loaded.placements[0].status = PimdirStatus::Created;
         loaded.placements[0].base = None;
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let [PimdirWriteOp::UpsertPlacement(p), drop] = ops.as_slice() else {
             panic!("expected a tombstone then a drop, got {ops:?}");
@@ -1355,11 +1338,11 @@ mod tests {
             if_match: None,
             resolves: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::UnknownHandle(h))) => {
+        match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Done(Err(PimdirMutateError::UnknownHandle(h))) => {
                 assert_eq!(h, "nope");
             }
             state => panic!("expected UnknownHandle, got {state:?}"),
@@ -1374,7 +1357,7 @@ mod tests {
             if_match: None,
             resolves: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut unnamed = loaded("1");
@@ -1382,8 +1365,8 @@ mod tests {
         unnamed.placements[0].level = PimdirLevel::Meta;
         unnamed.placements[0].base = None;
 
-        match mutate.resume(Some(PimdirArg::Load(unnamed))) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Unnamed(h))) => {
+        match mutate.resume(Some(Answer::Load(unnamed))) {
+            Step::Done(Err(PimdirMutateError::Unnamed(h))) => {
                 assert_eq!(h, "1");
             }
             state => panic!("expected Unnamed, got {state:?}"),
@@ -1406,12 +1389,12 @@ mod tests {
             body: b"hello".to_vec(),
             summary: Some(crate::summary::stub("{\"v\":1}")),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded("other")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded("other")))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let PimdirWriteOp::StoreObject { body, object } = &ops[0] else {
@@ -1446,14 +1429,14 @@ mod tests {
             body: b"x".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("existing");
         loaded.placements[0].link_id = Some(PimdirLinkId("mid:dup".into()));
 
-        match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::LinkExists(l))) => {
+        match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Done(Err(PimdirMutateError::LinkExists(l))) => {
                 assert_eq!(l, "mid:dup");
             }
             state => panic!("expected LinkExists, got {state:?}"),
@@ -1476,16 +1459,16 @@ mod tests {
             body: b"x".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("existing");
         loaded.placements[0].link_id = Some(PimdirLinkId("mid:gone".into()));
         loaded.placements[0].status = PimdirStatus::Tombstone;
 
-        match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_)) => {}
-            state => panic!("expected WantsWrite, got {state:?}"),
+        match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(_)) => {}
+            state => panic!("expected a write, got {state:?}"),
         }
     }
 
@@ -1496,76 +1479,13 @@ mod tests {
             if_match: None,
             resolves: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
+        let _ = mutate.resume(Some(Answer::Load(loaded("1"))));
 
-        match mutate.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(_)) => {}
+        match mutate.resume(Some(Answer::Write)) {
+            Step::Done(Ok(_)) => {}
             state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_arg_errors() {
-        let mutation = PimdirMutation::Remove {
-            handle: PimdirHandle::from("1"),
-            if_match: None,
-            resolves: None,
-        };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
-        let _ = mutate.resume(None);
-
-        match mutate.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Arg(
-                PimdirArgError::MissingArg,
-            ))) => {}
-            state => panic!("expected MissingArg, got {state:?}"),
-        }
-    }
-
-    /// A caller resuming a finished coroutine is told, not handed a success.
-    #[test]
-    fn a_completed_mutate_does_not_resume() {
-        let mutation = PimdirMutation::Remove {
-            handle: PimdirHandle::from("1"),
-            if_match: None,
-            resolves: None,
-        };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
-        let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
-        let _ = mutate.resume(Some(PimdirArg::Write));
-
-        match mutate.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Arg(
-                PimdirArgError::UnexpectedArg,
-            ))) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-        match mutate.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Arg(
-                PimdirArgError::UnexpectedArg,
-            ))) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn unexpected_arg_errors() {
-        let mutation = PimdirMutation::Remove {
-            handle: PimdirHandle::from("1"),
-            if_match: None,
-            resolves: None,
-        };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
-        let _ = mutate.resume(None);
-
-        match mutate.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Arg(
-                PimdirArgError::UnexpectedArg,
-            ))) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
         }
     }
 
@@ -1587,12 +1507,12 @@ mod tests {
             body: b"body".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         assert!(
@@ -1626,14 +1546,14 @@ mod tests {
                 body: b"body".to_vec(),
                 summary: None,
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation);
+            let mut mutate = stepped("inbox", mutation);
             let _ = mutate.resume(None);
 
             let mut loaded = loaded("1");
             loaded.placements[0].sort_key = PimdirSortKey::from("2026-01-01");
-            let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-                state => panic!("expected WantsWrite, got {state:?}"),
+            let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+                Step::Ask(Ask::Write(ops)) => ops,
+                state => panic!("expected a write, got {state:?}"),
             };
             let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
                 panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1666,7 +1586,7 @@ mod tests {
             body: b"body".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
@@ -1674,9 +1594,9 @@ mod tests {
         loaded.placements[0].level = PimdirLevel::Full;
         loaded.placements[0].base.as_mut().expect("a base").object = Some(PimdirHash::from("h1"));
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1703,7 +1623,7 @@ mod tests {
             body: b"body".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
@@ -1714,9 +1634,9 @@ mod tests {
         loaded.placements[0].conflict_object = Some(PimdirHash::from("h-remote"));
         loaded.placements[0].base.as_mut().expect("a base").object = Some(PimdirHash::from("h1"));
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1748,7 +1668,7 @@ mod tests {
             body: b"base".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
@@ -1761,9 +1681,9 @@ mod tests {
         base.revision = Some("r1".into());
         base.object = Some(PimdirHash::from("h-base"));
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1800,7 +1720,7 @@ mod tests {
             body: b"merged".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
@@ -1811,9 +1731,9 @@ mod tests {
         loaded.placements[0].conflict_object = Some(PimdirHash::from("h-remote"));
         loaded.placements[0].base = None;
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1842,12 +1762,12 @@ mod tests {
             body: b"body".to_vec(),
             summary: Some(crate::summary::stub("fresh")),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1873,7 +1793,7 @@ mod tests {
             body: b"merged".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
 
         let mut loaded = loaded("1");
@@ -1881,9 +1801,9 @@ mod tests {
         loaded.placements[0].conflict_revision = Some("r2".into());
         loaded.placements[0].conflict_object = Some(PimdirHash::from("h-remote"));
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -1919,10 +1839,10 @@ mod tests {
             body: b"merged".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => Ok(ops
+        match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => Ok(ops
                 .iter()
                 .map(|op| match op {
                     PimdirWriteOp::StoreObject { .. } => "store",
@@ -1932,8 +1852,8 @@ mod tests {
                     op => panic!("unexpected {op:?}"),
                 })
                 .collect()),
-            PimdirCoroutineState::Complete(Err(err)) => Err(err),
-            state => panic!("expected WantsWrite, got {state:?}"),
+            Step::Done(Err(err)) => Err(err),
+            state => panic!("expected a write, got {state:?}"),
         }
     }
 
@@ -2016,15 +1936,15 @@ mod tests {
     }
 
     /// Services the target read a staged create makes, answering `holds`.
-    fn stage(mutate: &mut PimdirMutate, holds: Vec<PimdirPlacement>) -> Vec<PimdirWriteOp> {
+    fn stage(mutate: &mut Mutate, holds: Vec<PimdirPlacement>) -> Vec<PimdirWriteOp> {
         let loaded = PimdirLoaded {
             placements: holds,
             checkpoint: None,
             ..Default::default()
         };
-        match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         }
     }
 
@@ -2035,11 +1955,14 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
 
-        match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
+        match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Ask(Ask::Load {
                 collection,
                 selection,
             }) => {
@@ -2052,7 +1975,7 @@ mod tests {
                     ]),
                 );
             }
-            state => panic!("expected WantsLoad, got {state:?}"),
+            state => panic!("expected a load, got {state:?}"),
         }
 
         let ops = stage(&mut mutate, Vec::new());
@@ -2082,12 +2005,12 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let mut held = loaded("1");
         held.placements[0].object = Some(PimdirHash::from("h1"));
         held.placements[0].level = PimdirLevel::Full;
         let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(held)));
+        let _ = mutate.resume(Some(Answer::Load(held)));
         let ops = stage(&mut mutate, Vec::new());
 
         let PimdirWriteOp::UpsertPlacement(create) = &ops[0] else {
@@ -2111,11 +2034,14 @@ mod tests {
                 target: "archive".into(),
             },
         ] {
-            let mut mutate = PimdirMutate::new("inbox", mutation).target_synced(false);
+            let mut mutate = stepped_on(PimdirMutateParams {
+                target_synced: false,
+                ..PimdirMutateParams::new("inbox", mutation)
+            });
             let _ = mutate.resume(None);
 
-            match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-                PimdirCoroutineState::Complete(Err(PimdirMutateError::Unsynced(target))) => {
+            match mutate.resume(Some(Answer::Load(loaded("1")))) {
+                Step::Done(Err(PimdirMutateError::Unsynced(target))) => {
                     assert_eq!(target, "archive");
                 }
                 state => panic!("expected Unsynced, got {state:?}"),
@@ -2130,9 +2056,12 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
+        let _ = mutate.resume(Some(Answer::Load(loaded("1"))));
         let ops = stage(&mut mutate, Vec::new());
 
         let PimdirWriteOp::UpsertPlacement(create) = &ops[0] else {
@@ -2199,14 +2128,13 @@ mod tests {
                 handle: PimdirHandle::from("1"),
                 target: "archive".into(),
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+            let mut mutate = stepped_on(PimdirMutateParams {
+                syncs_target: true,
+                ..PimdirMutateParams::new("inbox", mutation)
+            });
             let _ = mutate.resume(None);
-            match mutate.resume(Some(PimdirArg::Load(loaded.clone()))) {
-                PimdirCoroutineState::Complete(Err(PimdirMutateError::Unresolved {
-                    met,
-                    resolves,
-                    ..
-                })) => {
+            match mutate.resume(Some(Answer::Load(loaded.clone()))) {
+                Step::Done(Err(PimdirMutateError::Unresolved { met, resolves, .. })) => {
                     assert_eq!(met, conflicts);
                     assert_eq!(resolves, None);
                 }
@@ -2217,9 +2145,12 @@ mod tests {
                 handle: PimdirHandle::from("1"),
                 target: "archive".into(),
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+            let mut mutate = stepped_on(PimdirMutateParams {
+                syncs_target: true,
+                ..PimdirMutateParams::new("inbox", mutation)
+            });
             let _ = mutate.resume(None);
-            let _ = mutate.resume(Some(PimdirArg::Load(loaded)));
+            let _ = mutate.resume(Some(Answer::Load(loaded)));
             assert_eq!(stage(&mut mutate, Vec::new()).len(), 1, "the create alone");
         }
     }
@@ -2234,9 +2165,12 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
+        let _ = mutate.resume(Some(Answer::Load(loaded("1"))));
 
         let mut holder = loaded("1").placements.remove(0);
         holder.collection = "archive".into();
@@ -2258,10 +2192,13 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "inbox".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
-        let state = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
-        let PimdirCoroutineState::Complete(Err(err)) = state else {
+        let state = mutate.resume(Some(Answer::Load(loaded("1"))));
+        let Step::Done(Err(err)) = state else {
             panic!("expected a refusal, got {state:?}");
         };
         assert!(matches!(&err, PimdirMutateError::MoveInPlace(handle) if handle == "1"));
@@ -2271,13 +2208,13 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "inbox".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
-        let state = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
-        assert!(matches!(
-            state,
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { .. })
-        ));
+        let state = mutate.resume(Some(Answer::Load(loaded("1"))));
+        assert!(matches!(state, Step::Ask(Ask::Load { .. })));
     }
 
     /// A row on its way out holds no key against a create, as for an `Add`:
@@ -2288,9 +2225,12 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
-        let _ = mutate.resume(Some(PimdirArg::Load(loaded("1"))));
+        let _ = mutate.resume(Some(Answer::Load(loaded("1"))));
 
         let mut holder = loaded("1").placements.remove(0);
         holder.collection = "archive".into();
@@ -2323,11 +2263,14 @@ mod tests {
             handle: PimdirHandle::from("1"),
             target: "archive".into(),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation).syncs_target(true);
+        let mut mutate = stepped_on(PimdirMutateParams {
+            syncs_target: true,
+            ..PimdirMutateParams::new("inbox", mutation)
+        });
         let _ = mutate.resume(None);
         let mut source = loaded("1");
         source.placements[0].summary = message("Hi");
-        let _ = mutate.resume(Some(PimdirArg::Load(source)));
+        let _ = mutate.resume(Some(Answer::Load(source)));
 
         let mut holder = loaded("1").placements.remove(0);
         holder.collection = "archive".into();
@@ -2346,7 +2289,7 @@ mod tests {
     /// A mutation touches one row; an `Add` sees only the rows it may hit.
     #[test]
     fn a_mutation_reads_only_what_it_edits() {
-        let mut mutate = PimdirMutate::new(
+        let mut mutate = stepped(
             "inbox",
             PimdirMutation::Remove {
                 handle: "7".into(),
@@ -2355,13 +2298,13 @@ mod tests {
             },
         );
         match mutate.resume(None) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { selection, .. }) => {
+            Step::Ask(Ask::Load { selection, .. }) => {
                 assert_eq!(
                     selection,
                     PimdirLoadSelection::Handles(vec![PimdirHandle::from("7")])
                 );
             }
-            state => panic!("expected WantsLoad, got {state:?}"),
+            state => panic!("expected a load, got {state:?}"),
         }
 
         let add = PimdirMutation::Add {
@@ -2375,15 +2318,15 @@ mod tests {
             summary: None,
             sort_key: Default::default(),
         };
-        let mut mutate = PimdirMutate::new("inbox", add);
+        let mut mutate = stepped("inbox", add);
         match mutate.resume(None) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { selection, .. }) => {
+            Step::Ask(Ask::Load { selection, .. }) => {
                 assert_eq!(
                     selection,
                     PimdirLoadSelection::Links(vec![PimdirLinkId::from("m1")]),
                 );
             }
-            state => panic!("expected WantsLoad, got {state:?}"),
+            state => panic!("expected a load, got {state:?}"),
         }
     }
 
@@ -2412,11 +2355,11 @@ mod tests {
             body: b"body".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
@@ -2452,11 +2395,11 @@ mod tests {
             body: b"body".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("archive", mutation);
+        let mut mutate = stepped("archive", mutation);
         let _ = mutate.resume(None);
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
@@ -2482,11 +2425,11 @@ mod tests {
             flags: PimdirFlags::from_iter(["seen"]),
             base: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
@@ -2525,11 +2468,11 @@ mod tests {
             body: b"merged".to_vec(),
             summary: None,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let PimdirWriteOp::UpsertPlacement(p) = &ops[1] else {
@@ -2552,7 +2495,7 @@ mod tests {
     fn remove_diverged(
         conflict_object: Option<PimdirHash>,
         resolves: Option<Vec<PimdirHash>>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirMutateReport, PimdirMutateError>> {
+    ) -> Step<Result<PimdirMutateReport, PimdirMutateError>> {
         let mut loaded = loaded("1");
         loaded.placements[0].status = PimdirStatus::Conflict;
         loaded.placements[0].conflict_revision = Some("r2".into());
@@ -2568,9 +2511,9 @@ mod tests {
             if_match: None,
             resolves,
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        mutate.resume(Some(PimdirArg::Load(loaded)))
+        mutate.resume(Some(Answer::Load(loaded)))
     }
 
     /// A remove naming the diverging body it meets is the decision: the
@@ -2580,8 +2523,8 @@ mod tests {
     fn a_remove_naming_the_conflict_adopts_the_diverging_body() {
         let remote = PimdirHash::from("remote");
         let ops = match remove_diverged(Some(remote.clone()), Some(vec![remote.clone()])) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let [PimdirWriteOp::UpsertPlacement(p)] = &ops[..] else {
             panic!("one upsert, no settle for a binding's conflict: {ops:?}");
@@ -2611,7 +2554,7 @@ mod tests {
         ];
         for (conflict_object, resolves) in refused {
             match remove_diverged(conflict_object.clone(), resolves.clone()) {
-                PimdirCoroutineState::Complete(Err(err)) => {
+                Step::Done(Err(err)) => {
                     assert_eq!(err.code(), "conflict-unresolved");
                     let PimdirMutateError::Unresolved { met, .. } = err else {
                         panic!("expected Unresolved, got {err:?}");
@@ -2632,10 +2575,10 @@ mod tests {
             if_match: None,
             resolves: Some(vec![PimdirHash::from("remote")]),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
-        match mutate.resume(Some(PimdirArg::Load(loaded("1")))) {
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Unresolved { met, .. })) => {
+        match mutate.resume(Some(Answer::Load(loaded("1")))) {
+            Step::Done(Err(PimdirMutateError::Unresolved { met, .. })) => {
                 assert!(met.is_empty());
             }
             state => panic!("expected a refusal, got {state:?}"),
@@ -2654,15 +2597,15 @@ mod tests {
                 if_match: None,
                 resolves,
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation);
+            let mut mutate = stepped("inbox", mutation);
             let _ = mutate.resume(None);
             let loaded = item_conflicted(PimdirStatus::Conflict, Some("theirs"));
-            mutate.resume(Some(PimdirArg::Load(loaded)))
+            mutate.resume(Some(Answer::Load(loaded)))
         };
 
         let ops = match remove(Some(vec![theirs])) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let [
             PimdirWriteOp::Settle { handle, .. },
@@ -2676,7 +2619,7 @@ mod tests {
 
         assert!(matches!(
             remove(None),
-            PimdirCoroutineState::Complete(Err(PimdirMutateError::Unresolved { .. }))
+            Step::Done(Err(PimdirMutateError::Unresolved { .. }))
         ));
     }
 
@@ -2691,15 +2634,15 @@ mod tests {
                 if_match: Some(PimdirHash::from(read)),
                 resolves: None,
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation);
+            let mut mutate = stepped("inbox", mutation);
             let _ = mutate.resume(None);
             let mut loaded = loaded("1");
             loaded.placements[0].object = Some(PimdirHash::from("held"));
-            mutate.resume(Some(PimdirArg::Load(loaded)))
+            mutate.resume(Some(Answer::Load(loaded)))
         };
 
         match remove("read") {
-            PimdirCoroutineState::Complete(Err(err)) => {
+            Step::Done(Err(err)) => {
                 assert_eq!(err.code(), "body-replaced");
                 let PimdirMutateError::Replaced { read, held, .. } = err else {
                     panic!("expected Replaced, got {err:?}");
@@ -2709,10 +2652,7 @@ mod tests {
             }
             state => panic!("expected a refusal, got {state:?}"),
         }
-        assert!(matches!(
-            remove("held"),
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_))
-        ));
+        assert!(matches!(remove("held"), Step::Ask(Ask::Write(_))));
     }
 
     /// A flag change stating the set its producer read is applied as a
@@ -2727,14 +2667,14 @@ mod tests {
             flags: PimdirFlags::from_iter(["answered", "seen"]),
             base: Some(PimdirFlags::from_iter(["todo", "seen"])),
         };
-        let mut mutate = PimdirMutate::new("inbox", mutation);
+        let mut mutate = stepped("inbox", mutation);
         let _ = mutate.resume(None);
         let mut loaded = loaded("1");
         loaded.placements[0].flags = PimdirFlags::from_iter(["todo", "flagged", "seen"]);
 
-        let ops = match mutate.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match mutate.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -2756,23 +2696,20 @@ mod tests {
                 flags: PimdirFlags::from_iter(["seen"]),
                 base,
             };
-            let mut mutate = PimdirMutate::new("inbox", mutation);
+            let mut mutate = stepped("inbox", mutation);
             let _ = mutate.resume(None);
             let mut loaded = loaded("1");
             loaded.placements[0].flags = PimdirFlags::Unknown;
-            mutate.resume(Some(PimdirArg::Load(loaded)))
+            mutate.resume(Some(Answer::Load(loaded)))
         };
 
         match change(Some(PimdirFlags::default())) {
-            PimdirCoroutineState::Complete(Err(err)) => {
+            Step::Done(Err(err)) => {
                 assert_eq!(err.code(), "flags-unknown");
             }
             state => panic!("expected a refusal, got {state:?}"),
         }
-        assert!(matches!(
-            change(None),
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_))
-        ));
+        assert!(matches!(change(None), Step::Ask(Ask::Write(_))));
     }
 
     /// A failure names its cause, a contract break riding as the source.
@@ -2790,9 +2727,5 @@ mod tests {
             exists.to_string(),
             "Pimdir MUTATE failed: link id already present: mid",
         );
-
-        let arg = PimdirMutateError::from(PimdirArgError::MissingArg);
-        assert_eq!(arg.to_string(), PimdirArgError::MissingArg.to_string());
-        assert!(error::Error::source(&arg).is_some());
     }
 }

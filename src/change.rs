@@ -30,7 +30,8 @@ use crate::{
 ///
 /// Pushes are at-least-once: a crash between a serviced push and its
 /// recording write replays the change, within one
-/// [`PUSH_CHUNK`](crate::sync::PimdirSync::PUSH_CHUNK), keyed the same.
+/// [`PIMDIR_SYNC_PUSH_CHUNK`](crate::sync::PIMDIR_SYNC_PUSH_CHUNK), keyed
+/// the same.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PimdirChange {
     /// What the remote is asked to do.

@@ -6,7 +6,7 @@
 //! deletes its row under one savepoint, a bounded run of them in one
 //! transaction.
 
-use core::slice;
+use core::{pin::pin, slice};
 
 use alloc::{
     borrow::Cow,
@@ -24,6 +24,11 @@ use std::{
     sync::Arc,
 };
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use log::debug;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, named_params};
 
@@ -48,12 +53,12 @@ use crate::{
         PimdirStoreIdentity, PimdirSupersedes,
     },
     collection::PimdirCollectionId,
-    coroutine::*,
+    coroutine::{PimdirCollectionLoadParams, PimdirStoreOutput, PimdirStoreSeam, PimdirStoreYield},
     hash::PimdirHasher,
-    hub::PimdirSourceId,
+    hub::{PimdirHub, PimdirSourceId},
     intent::{PimdirCollectionCreate, PimdirCollectionDelete, PimdirCollectionRename},
     load::{PimdirLoadSelection, PimdirLoaded},
-    mutate::{self, PimdirMutate, PimdirMutation},
+    mutate::{self, PimdirMutateParams, PimdirMutation, pimdir_mutate},
     object::{PimdirHash, PimdirObject},
     placement::{
         PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement, PimdirSortKey,
@@ -1929,7 +1934,7 @@ type Staged = (PimdirSourceId, Vec<PimdirWriteOp>, Option<Staging>);
 /// into a collection with no declared kind parks rather than ensuring a
 /// collection nothing configured.
 /// The create a queued `add` stages over what `source` holds of its key in
-/// `collection` (STORAGE §9, SYNC §7), as [`PimdirMutate`] stages an
+/// `collection` (STORAGE §9, SYNC §7), as [`pimdir_mutate`] stages an
 /// `Add`'s: the source's own tombstone of the same message is revived
 /// under the handle it is bound to, a binding pinning one, and one of
 /// another message, or a live row, has the key minted over the provisional
@@ -2255,58 +2260,92 @@ fn stage_action(
     let staging = mutation
         .create_target()
         .and_then(|target| Staging::of(source, own, target, &sources));
-    let mut mutate = PimdirMutate::new(collection_id.clone(), mutation)
-        .syncs_target(sources.contains(&source.0))
-        .target_synced(!sources.is_empty());
-    let _ = mutate.resume(None);
-    let placements = hub.project(&collection_id, source);
+    let mut params = PimdirMutateParams::new(collection_id, mutation);
+    params.syncs_target = sources.contains(&source.0);
+    params.target_synced = !sources.is_empty();
+    let mutate = pin!(pimdir_mutate(Io::<PimdirStoreSeam>::new(), params));
+    let mut pump = Pump::<PimdirStoreSeam, _, _>::new(mutate, ReadBufferNone::default());
+
+    let mut edited = Some(hub);
+    loop {
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(Ok(_)) => {
+                return Ok(Err(PimdirOutcome::Parked(
+                    "unexpected mutate state: completed without a write".into(),
+                )));
+            }
+            PumpState::Complete(Err(err)) => {
+                return Ok(Err(PimdirOutcome::Parked(err.to_string())));
+            }
+        };
+        let loaded = match request {
+            PimdirStoreYield::Load(params) => match edited.take() {
+                Some(hub) => load_edited(hub, &params.collection, source),
+                None => load_target(tx, params, source, staging.as_ref())?,
+            },
+            PimdirStoreYield::Write(ops) => {
+                let ops = ops
+                    .into_iter()
+                    .filter(|op| !matches!(op, PimdirWriteOp::StoreObject { .. }))
+                    .collect();
+                return Ok(Ok((source.clone(), ops, staging)));
+            }
+            PimdirStoreYield::Lookup(_) | PimdirStoreYield::Verify(_) => {
+                return Ok(Err(PimdirOutcome::Parked(
+                    "unexpected mutate state: neither a load nor a write".into(),
+                )));
+            }
+        };
+        answer.reply(PimdirStoreOutput::Load(loaded));
+    }
+}
+
+/// The collection a staged edit is made in, from the hub already read:
+/// every placement `source` projects, whatever the edit selects, with the
+/// conflicts standing on them.
+fn load_edited(
+    hub: PimdirHub,
+    collection: &PimdirCollectionId,
+    source: &PimdirSourceId,
+) -> PimdirLoaded {
+    let placements = hub.project(collection, source);
     let conflicted = hub.conflicted(&placements);
-    let mut state = mutate.resume(Some(PimdirArg::Load(PimdirLoaded {
+    PimdirLoaded {
         placements,
         conflicted,
         ..Default::default()
-    })));
+    }
+}
 
-    // NOTE: a copy or a move reads its target for the identity it carries.
-    while let PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
+/// What a copy or a move reads of its target for the identity it carries,
+/// as the source `staging` names there.
+fn load_target(
+    tx: &Connection,
+    params: PimdirCollectionLoadParams,
+    source: &PimdirSourceId,
+    staging: Option<&Staging>,
+) -> Result<PimdirLoaded, PimdirError> {
+    let PimdirCollectionLoadParams {
         collection,
         selection,
-    }) = state
-    {
-        let links = match &selection {
-            PimdirLoadSelection::Links(links) => {
-                links.iter().map(|l| l.0.clone()).collect::<Vec<_>>()
-            }
-            _ => Vec::new(),
-        };
-        let hub = write::read_hub(tx, &collection.0, Some(&links))?;
-        let theirs = staging
-            .as_ref()
-            .filter(|staging| staging.target == collection)
-            .map_or(source, |staging| &staging.source);
-        let mut placements = hub.project(&collection, theirs);
-        if matches!(selection, PimdirLoadSelection::Links(_)) {
-            write::retain_links(&hub, theirs, &mut placements);
-        }
-        state = mutate.resume(Some(PimdirArg::Load(PimdirLoaded {
-            placements,
-            ..Default::default()
-        })));
+    } = params;
+    let links = match &selection {
+        PimdirLoadSelection::Links(links) => links.iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let hub = write::read_hub(tx, &collection.0, Some(&links))?;
+    let theirs = staging
+        .filter(|staging| staging.target == collection)
+        .map_or(source, |staging| &staging.source);
+    let mut placements = hub.project(&collection, theirs);
+    if matches!(selection, PimdirLoadSelection::Links(_)) {
+        write::retain_links(&hub, theirs, &mut placements);
     }
-
-    match state {
-        PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => {
-            let ops = ops
-                .into_iter()
-                .filter(|op| !matches!(op, PimdirWriteOp::StoreObject { .. }))
-                .collect();
-            Ok(Ok((source.clone(), ops, staging)))
-        }
-        PimdirCoroutineState::Complete(Err(err)) => Ok(Err(PimdirOutcome::Parked(err.to_string()))),
-        state => Ok(Err(PimdirOutcome::Parked(format!(
-            "unexpected mutate state: {state:?}"
-        )))),
-    }
+    Ok(PimdirLoaded {
+        placements,
+        ..Default::default()
+    })
 }
 
 /// Why an `update` or a `remove` of item `seq` parks over the conflict it

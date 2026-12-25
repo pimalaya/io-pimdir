@@ -40,7 +40,7 @@ contact = ["dep:unicode-normalization", "dep:vcard-rs"]
 calendar = ["dep:ical-rs", "dep:unicode-normalization"]
 search = ["client", "dep:unicode-normalization"]
 indexer = ["mail", "contact", "calendar"]
-pim = ["dep:chrono", "dep:io-free", "dep:io-pim", "dep:secrecy"]
+pim = ["dep:chrono", "dep:io-pim", "dep:secrecy"]
 cli = ["client", "search", "indexer", "dep:anyhow", "dep:clap", "jiff/std", "dep:pimalaya-cli", "dep:schemars", "dep:simd-cpu"]
 vendored = ["rusqlite?/bundled"]
 
@@ -73,7 +73,7 @@ clap = { version = "4.4", default-features = false, features = ["derive", "std",
 encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
 fs4 = { version = "1.1", default-features = false, features = ["sync"], optional = true }
 ical-rs = { version = "0.7.3", default-features = false, features = ["parser", "tzdb"], optional = true }
-io-free = { version = "0.1", default-features = false, optional = true }
+io-free = { version = "0.1", default-features = false }
 io-pim = { version = "0.1", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, features = ["alloc", "tzdb-bundle-always"] }
 log = { version = "0.4", default-features = false }
@@ -101,4 +101,6 @@ io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
 io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
 io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "coroutine-v2" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "coroutine-v2" }

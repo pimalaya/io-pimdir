@@ -12,7 +12,7 @@
 //! held elsewhere is reported, never waited out. The index is derived:
 //! dropping index.db loses nothing.
 //!
-//! The refresh is [`PimdirIndexRefresh`], the I/O-free coroutine an owner
+//! The refresh is [`pimdir_index_refresh`], the I/O-free coroutine an owner
 //! holding its own database runs too, answered here through the canonical
 //! statements one transaction per run.
 //!
@@ -36,6 +36,7 @@ use core::mem;
 use core::{
     cell::{Cell, RefCell},
     cmp::Ordering,
+    pin::pin,
 };
 
 use alloc::{
@@ -60,6 +61,11 @@ use std::{
 
 #[cfg(feature = "indexer")]
 use fs4::FileExt;
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use jiff::tz::TimeZone;
 use log::{debug, trace};
 use rusqlite::{
@@ -78,7 +84,6 @@ use crate::{
         search::compile::{Categories, Compiled, Ends, Labels, Probe},
     },
     codec,
-    coroutine::PimdirCoroutineState,
     object::PimdirHash,
     placement::{PimdirFlags, PimdirLevel, PimdirLinkId},
     property,
@@ -90,7 +95,8 @@ use crate::{
         plan::{
             CAP, PimdirPlan, PimdirPlanAccess, PimdirPlanBound, PimdirPlanCosts, PimdirPlanDriver,
             PimdirPlanExtent, PimdirPlanForce, PimdirPlanNode, PimdirSearchCursor,
-            PimdirSearchSort, PimdirWalk, PimdirWalkCollection, PimdirWalkOutput, PimdirWalkRow,
+            PimdirSearchSort, PimdirWalkCollection, PimdirWalkOutput, PimdirWalkParams,
+            PimdirWalkRead, PimdirWalkRow, pimdir_walk, walk_head_bound,
         },
         query::{PimdirQuery, PimdirQueryKind, PimdirQueryPredicate},
     },
@@ -99,7 +105,7 @@ use crate::{
 #[cfg(feature = "indexer")]
 use crate::{
     client::{checkpoint, lock, search::refresh::Statements},
-    search::refresh::PimdirIndexRefresh,
+    search::refresh::{PimdirIndexRefreshParams, PimdirIndexSeam, pimdir_index_refresh},
 };
 
 /// The file a refresh locks exclusively (SEARCH §3).
@@ -888,7 +894,7 @@ impl PimdirIndex {
     /// holds its full-text merges back and merges once at its end, each
     /// table into one segment.
     ///
-    /// Each run is one [`PimdirIndexRefresh`], its yields answered and its
+    /// Each run is one [`pimdir_index_refresh`], its reads answered and its
     /// ops written through the canonical statements, so this index and one
     /// an owner keeps on its own SQLite fold alike. Each run writes the
     /// cursor it reached, so a pass cut short resumes there; the
@@ -967,18 +973,17 @@ impl PimdirIndex {
             };
             let mut held = 0;
             loop {
-                let mut run = PimdirIndexRefresh::new(now, batch);
-                run.floating_zone.clone_from(&options.floating_zone);
-                run.missing = mem::take(&mut first);
-                let mut arg = None;
+                let mut params = PimdirIndexRefreshParams::new(now, batch);
+                params.floating_zone.clone_from(&options.floating_zone);
+                params.missing = mem::take(&mut first);
+                let run = pin!(pimdir_index_refresh(Io::<PimdirIndexSeam>::new(), params));
+                let mut pump = Pump::<PimdirIndexSeam, _, _>::new(run, ReadBufferNone::default());
                 let output = loop {
-                    match run.resume(arg.take()) {
-                        PimdirCoroutineState::Yielded(want) => {
-                            arg = Some(statements.answer(want)?);
+                    match pump.resume() {
+                        PumpState::Yielded { request, answer } => {
+                            answer.reply(statements.answer(request)?);
                         }
-                        PimdirCoroutineState::Complete(output) => {
-                            break output.map_err(PimdirError::Refresh)?;
-                        }
+                        PumpState::Complete(output) => break output,
                     }
                 };
 
@@ -1114,7 +1119,7 @@ impl PimdirIndex {
     ///
     /// The plan reads the query's smallest set when a page of it costs
     /// less than a walk, else walks the scope's collections in the
-    /// store's order until the page is full (`PimdirWalk`); the
+    /// store's order until the page is full (`pimdir_walk`); the
     /// `title`, `sender` and `relevance` orders read every hit.
     ///
     /// One read transaction holds the page, its presentation and its
@@ -1876,7 +1881,7 @@ impl PimdirIndex {
     }
 
     /// The first `need` hits after `after` in a dated `sort`, walked from
-    /// the scope's collections in the store's order ([`PimdirWalk`]);
+    /// the scope's collections in the store's order ([`pimdir_walk`]);
     /// `None` when the walk examined more than `budget` rows first.
     fn walk(
         &self,
@@ -1886,8 +1891,8 @@ impl PimdirIndex {
         need: usize,
         budget: Option<u64>,
     ) -> Result<Option<Vec<Found>>, PimdirError> {
-        let dated = PimdirWalk::head_bound(sort, after, false);
-        let undated = PimdirWalk::head_bound(sort, after, true);
+        let dated = walk_head_bound(sort, after, false);
+        let undated = walk_head_bound(sort, after, true);
         let phase = |bound: Option<(bool, Option<&str>)>| {
             bound.map(|(ascending, key)| (ascending, key.is_some()))
         };
@@ -1908,11 +1913,21 @@ impl PimdirIndex {
             })
         })?;
 
-        let mut walk = PimdirWalk::new(sort, after, need, collections.clone(), budget);
-        let mut arg = None;
+        let params = PimdirWalkParams {
+            sort,
+            cursor: after.cloned(),
+            need,
+            collections: collections.clone(),
+            budget,
+        };
+        let walk = pin!(pimdir_walk(Io::<PimdirWalkRead>::new(), params));
+        let mut pump = Pump::<PimdirWalkRead, _, _>::new(walk, ReadBufferNone::default());
         loop {
-            match walk.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(step) => {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: step,
+                    answer,
+                } => {
                     let collection = &collections[step.collection];
                     let account = Value::from(
                         (!collection.account.is_empty()).then(|| collection.account.clone()),
@@ -1947,9 +1962,9 @@ impl PimdirIndex {
                                 pass: row.get::<_, i64>(2)? != 0,
                             })
                         })?;
-                    arg = Some(rows);
+                    answer.reply(rows);
                 }
-                PimdirCoroutineState::Complete(PimdirWalkOutput::Page(places)) => {
+                PumpState::Complete(PimdirWalkOutput::Page(places)) => {
                     let found = places
                         .into_iter()
                         .map(|place| Found {
@@ -1961,7 +1976,7 @@ impl PimdirIndex {
                         .collect();
                     return Ok(Some(found));
                 }
-                PimdirCoroutineState::Complete(PimdirWalkOutput::Exceeded) => return Ok(None),
+                PumpState::Complete(PimdirWalkOutput::Exceeded) => return Ok(None),
             }
         }
     }

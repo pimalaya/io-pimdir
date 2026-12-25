@@ -3880,7 +3880,7 @@ fn an_id_of_digits_names_the_seq_and_the_link_id() {
 
 /// The refresh coroutine answered over an index held in plain maps, as an
 /// owner holding its own database in another language answers it: every
-/// yield answered from the store and from the maps, every op mapped to
+/// request answered from the store and from the maps, every op mapped to
 /// them, never through the crate's `PimdirIndex`. The index it leaves must
 /// be the one `PimdirIndex` builds, row for row.
 mod memory {
@@ -3888,22 +3888,28 @@ mod memory {
         collections::{BTreeMap, BTreeSet},
         fs,
         path::Path,
+        pin::pin,
     };
 
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
     use io_pimdir::{
         change::{PimdirDropReason, PimdirWriteOp},
         client::{PimdirStore, reader::PimdirReader, search::PimdirIndex},
         codec,
         collection::PimdirCollectionId,
-        coroutine::PimdirCoroutineState,
         object::PimdirHash,
         placement::{PimdirHandle, PimdirLinkId},
         search::refresh::{
-            PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHorizon,
-            PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow, PimdirIndexMeta,
-            PimdirIndexObject, PimdirIndexOp, PimdirIndexPlacement, PimdirIndexPresence,
-            PimdirIndexRefresh, PimdirIndexRefreshArg, PimdirIndexRefreshYield, PimdirIndexSummary,
-            PimdirIndexText, PimdirIndexThreadRow,
+            PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHeld,
+            PimdirIndexHorizon, PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow,
+            PimdirIndexMeta, PimdirIndexObject, PimdirIndexOp, PimdirIndexOutput,
+            PimdirIndexPlacement, PimdirIndexPresence, PimdirIndexReexpandParams,
+            PimdirIndexRefreshParams, PimdirIndexSeam, PimdirIndexSummary, PimdirIndexText,
+            PimdirIndexThreadRow, PimdirIndexYield, pimdir_index_refresh,
         },
         sql,
         summary::{PimdirAddress, PimdirAddressRole},
@@ -3963,15 +3969,18 @@ mod memory {
         fn refresh(&mut self, now: i64, batch: usize, zone: &str) {
             let mut first = true;
             loop {
-                let mut run = PimdirIndexRefresh::new(now, batch);
-                run.floating_zone = zone.into();
-                run.missing = first;
+                let mut params = PimdirIndexRefreshParams::new(now, batch);
+                params.floating_zone = zone.into();
+                params.missing = first;
                 first = false;
-                let mut arg = None;
+                let run = pin!(pimdir_index_refresh(Io::<PimdirIndexSeam>::new(), params));
+                let mut pump = Pump::<PimdirIndexSeam, _, _>::new(run, ReadBufferNone::default());
                 let output = loop {
-                    match run.resume(arg.take()) {
-                        PimdirCoroutineState::Yielded(want) => arg = Some(self.answer(want)),
-                        PimdirCoroutineState::Complete(output) => break output.unwrap(),
+                    match pump.resume() {
+                        PumpState::Yielded { request, answer } => {
+                            answer.reply(self.answer(request));
+                        }
+                        PumpState::Complete(output) => break output,
                     }
                 };
                 if output.exhausted {
@@ -4134,9 +4143,9 @@ mod memory {
             }
         }
 
-        fn answer(&mut self, want: PimdirIndexRefreshYield) -> PimdirIndexRefreshArg {
-            match want {
-                PimdirIndexRefreshYield::WantsIndexState => {
+        fn answer(&mut self, request: PimdirIndexYield) -> PimdirIndexOutput<'static> {
+            match request {
+                PimdirIndexYield::Meta(()) => {
                     let mut meta = self.meta.clone();
                     (meta.head, meta.purges) = self
                         .store
@@ -4146,14 +4155,14 @@ mod memory {
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .unwrap();
-                    PimdirIndexRefreshArg::IndexState(meta)
+                    PimdirIndexOutput::Meta(meta)
                 }
-                PimdirIndexRefreshYield::WantsReexpand {
+                PimdirIndexYield::Reexpand(PimdirIndexReexpandParams {
                     old,
                     new,
                     tzdb_version,
                     floating_zone,
-                } => {
+                }) => {
                     let every = tzdb_version != self.meta.tzdb_version
                         || floating_zone != self.meta.floating_zone;
                     let mut stmt = self
@@ -4195,15 +4204,15 @@ mod memory {
                         })
                         .map(|(key, ..)| key)
                         .collect();
-                    PimdirIndexRefreshArg::Reexpand(keys)
+                    PimdirIndexOutput::Reexpand(keys)
                 }
-                PimdirIndexRefreshYield::WantsFeed { since, limit } => {
-                    PimdirIndexRefreshArg::Feed(self.feed(
+                PimdirIndexYield::Feed(params) => {
+                    PimdirIndexOutput::Feed(self.feed(
                         sql::search::LOAD_CHANGED_ITEMS,
-                        rusqlite::named_params! { ":since": since, ":limit": limit as i64 },
+                        rusqlite::named_params! { ":since": params.since, ":limit": params.limit as i64 },
                     ))
                 }
-                PimdirIndexRefreshYield::WantsMissing => {
+                PimdirIndexYield::Missing(()) => {
                     let mut rows = Vec::new();
                     for (collection, seq) in &self.missing {
                         rows.extend(self.feed(
@@ -4223,32 +4232,31 @@ mod memory {
                         ));
                     }
                     rows.sort_by_key(|row| row.changed);
-                    PimdirIndexRefreshArg::Feed(rows)
+                    PimdirIndexOutput::Missing(rows)
                 }
-                PimdirIndexRefreshYield::WantsHeld {
-                    placements,
-                    objects,
-                } => PimdirIndexRefreshArg::Held {
-                    placements: placements
+                PimdirIndexYield::Held(params) => PimdirIndexOutput::Held(PimdirIndexHeld {
+                    placements: params
+                        .placements
                         .into_iter()
                         .filter_map(|key| self.held(&(key.collection, key.seq)))
                         .collect(),
-                    objects: objects
+                    objects: params
+                        .objects
                         .into_iter()
                         .filter(|hash| self.objects.contains_key(hash.as_str()))
                         .collect(),
-                },
-                PimdirIndexRefreshYield::WantsBodies { hashes } => {
+                }),
+                PimdirIndexYield::Bodies(hashes) => {
                     let blobs = self.reader.blobs();
-                    PimdirIndexRefreshArg::Bodies(
+                    PimdirIndexOutput::Bodies(
                         hashes
                             .into_iter()
                             .filter_map(|hash| Some((hash.clone(), blobs.get(&hash).unwrap()?)))
                             .collect(),
                     )
                 }
-                PimdirIndexRefreshYield::WantsSummaries { placements } => {
-                    PimdirIndexRefreshArg::Summaries(
+                PimdirIndexYield::Summaries(placements) => {
+                    PimdirIndexOutput::Summaries(
                         placements
                             .into_iter()
                             .map(|key| {
@@ -4258,8 +4266,8 @@ mod memory {
                             .collect(),
                     )
                 }
-                PimdirIndexRefreshYield::WantsMessages { link_ids } => {
-                    PimdirIndexRefreshArg::Messages(
+                PimdirIndexYield::Messages(link_ids) => {
+                    PimdirIndexOutput::Messages(
                         link_ids
                             .into_iter()
                             .map(|link_id| {
@@ -4269,7 +4277,7 @@ mod memory {
                             .collect(),
                     )
                 }
-                PimdirIndexRefreshYield::WantsThreadRows { threads } => {
+                PimdirIndexYield::Threads(threads) => {
                     let mut rows = Vec::new();
                     for (link_id, (thread, parent)) in &self.messages {
                         if !threads.contains(thread) {
@@ -4289,9 +4297,9 @@ mod memory {
                             sort_key,
                         });
                     }
-                    PimdirIndexRefreshArg::ThreadRows(rows)
+                    PimdirIndexOutput::Threads(rows)
                 }
-                PimdirIndexRefreshYield::WantsGone => {
+                PimdirIndexYield::Gone(()) => {
                     let placements = self
                         .placements
                         .keys()
@@ -4329,16 +4337,16 @@ mod memory {
                         })
                         .map(|hash| PimdirHash(hash.clone()))
                         .collect();
-                    PimdirIndexRefreshArg::Gone(PimdirIndexGone {
+                    PimdirIndexOutput::Gone(PimdirIndexGone {
                         placements,
                         objects,
                     })
                 }
-                PimdirIndexRefreshYield::Writes(ops) => {
+                PimdirIndexYield::Write(ops) => {
                     for op in ops {
                         self.write(op);
                     }
-                    PimdirIndexRefreshArg::Written
+                    PimdirIndexOutput::Write(())
                 }
             }
         }

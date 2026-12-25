@@ -6,7 +6,7 @@ status: current
 
 # Rekey
 
-`PimdirRekey` is the I/O-free coroutine that rebuilds one collection onto a new handle space. A source may renumber every member without any of them changing (an IMAP `UIDVALIDITY` bump, a provider migration, a mailbox restored from backup), and every handle the replica holds is void at once. The spine is re-enumerated and the stored state is carried onto it **by link id**, which is the only identifier that survived, so bodies, summaries, bases and pending local edits are kept rather than re-fetched.
+`pimdir_rekey` is the I/O-free coroutine that rebuilds one collection onto a new handle space. A source may renumber every member without any of them changing (an IMAP `UIDVALIDITY` bump, a provider migration, a mailbox restored from backup), and every handle the replica holds is void at once. The spine is re-enumerated and the stored state is carried onto it **by link id**, which is the only identifier that survived, so bodies, summaries, bases and pending local edits are kept rather than re-fetched.
 
 It is a distinct verb rather than a resync because a resync cannot tell the two apart: reading the new handles as unknown members and the old ones as vanished would delete the collection and download it again, losing every staged edit on the way.
 
@@ -37,7 +37,7 @@ A mutable member whose listed revision differs from the one its old base held, o
 ### Requirement: A rebuild reads every page before its one batch
 A rekey SHALL list a round over the whole collection whatever the scope, every page read before its one batch is written, a rejected cursor relisting it from the start, and name each member from its meta, fetching nothing (pimdir SYNC §8): the old handles being void, it is the one listing whose absence covers every member. The batch lands the last checkpoint a page carried, none keeping the old one, and leaves the coverage as it was.
 
-A page neither `last` nor carrying a cursor SHALL complete the rekey with `PimdirArgError::UnresumablePage`, and a page that is not a round's (`complete` false) with `PimdirArgError::IncompleteListing`, writing nothing: the rebuild's absence covers every member, so only a whole round may answer it.
+A page neither `last` nor carrying a cursor SHALL complete the rekey with `PimdirListingError::Unresumable`, and a page that is not a round's (`complete` false) with `PimdirListingError::Incomplete`, writing nothing: the rebuild's absence covers every member, so only a whole round may answer it.
 
 #### Scenario: A delta answering a rekey
 - GIVEN an old spine of two placements
@@ -111,10 +111,10 @@ Rebuilding a collection onto a new handle space SHALL carry each placement's key
 The engine emits no op for the epoch bump: a batch carrying a `Rekeyed` drop is a rebuild, and the store bumps the collection's generation in the transaction applying it (pimdir STORAGE §12, SYNC §8).
 
 ### Requirement: A rekey missing most members, or listing none, parks
-A rekey whose listing leaves more than half of the source's based bindings in the collection with no member, those bindings numbering at least 20, SHALL write nothing (no drop, no upsert, the checkpoint and the generation unmoved) unless `PimdirRekey::accept_absences` is set (`PimdirSourceStore::rekey(collection, accept_absences, remote)`), and `PimdirRekeyReport::parked` carries the counts (pimdir SYNC §8, vectors/sync/89). A rekey whose listing names no member SHALL park the same way while any based binding of the source is absent, whatever their number (src/rekey.rs `an_empty_listing_parks_the_rekey`). The old checkpoint still names the old handle space, so the next run names the rekey again.
+A rekey whose listing leaves more than half of the source's based bindings in the collection with no member, those bindings numbering at least 20, SHALL write nothing (no drop, no upsert, the checkpoint and the generation unmoved) unless the run is told to `accept_absences` (`PimdirSourceStore::rekey(collection, accept_absences, remote)`), and `PimdirRekeyReport::parked` carries the counts (pimdir SYNC §8, vectors/sync/89). A rekey whose listing names no member SHALL park the same way while any based binding of the source is absent, whatever their number (src/rekey.rs `an_empty_listing_parks_the_rekey`). The old checkpoint still names the old handle space, so the next run names the rekey again.
 
 ### Requirement: A rekey from a capped listing parks on any absence
-A rekey whose listing the source caps, a page of it stating `PimdirRemoteSnapshot::capped` ([seam](seam.md); pimdir SYNC §4), SHALL write nothing (no drop, no upsert, the checkpoint and the generation unmoved) while any based binding of the source in the collection resolves to no member, whatever their number, unless `PimdirRekey::accept_absences` is set, and `PimdirRekeyReport::parked` carries the counts (pimdir SYNC §8, vectors/sync/159). A capped listing leaves out members the source still holds, so such a binding is no absence the listing proves, and its old handle names nothing in the new space: it can be neither dropped as gone nor carried as it is. Accepted, the rekey is written as any other, each such binding dropped `Deleted`, or re-staged where it holds an edit. A capped rekey every based binding resolves in is written.
+A rekey whose listing the source caps, a page of it stating `PimdirRemoteSnapshot::capped` ([seam](seam.md); pimdir SYNC §4), SHALL write nothing (no drop, no upsert, the checkpoint and the generation unmoved) while any based binding of the source in the collection resolves to no member, whatever their number, unless the run is told to `accept_absences`, and `PimdirRekeyReport::parked` carries the counts (pimdir SYNC §8, vectors/sync/159). A capped listing leaves out members the source still holds, so such a binding is no absence the listing proves, and its old handle names nothing in the new space: it can be neither dropped as gone nor carried as it is. Accepted, the rekey is written as any other, each such binding dropped `Deleted`, or re-staged where it holds an edit. A capped rekey every based binding resolves in is written.
 
 The bindings counted absent there are every based one no member resolved to, a delivered create aside: those the rebuild would drop `Deleted` and those holding an edit it would re-stage as a pending create, which the next sync would add beside the member the cap left out. The guard of a rekey no cap bounds counts the `Deleted` drops alone, as it did.
 
@@ -152,7 +152,7 @@ A rebuild SHALL find the old copies of a member's identity by the key each carri
 - THEN every copy is carried (`rekeyed` counts it, `pulled` and `dropped` do not), with its body and staged flag, nothing retained, and a second source mirroring the mailbox keeps both messages on its server (tests/engine/rekey_copies.rs)
 
 ### Requirement: A rebuild grows with the collection
-A rebuild SHALL index the old copies by identity once (`PimdirRekey::copies`) rather than scan every old placement per listed member, and the hub's absorb SHALL find the binding a drop or a delivery names through an index of the batch's handles, checked to bind it still, rather than walk every item per drop; so a rekey of a whole collection, every handle dropped then upserted, costs in the engine and in the store's write what the collection's size does, not its square.
+A rebuild SHALL index the old copies by identity once (src/rekey.rs, `copies`) rather than scan every old placement per listed member, and the hub's absorb SHALL find the binding a drop or a delivery names through an index of the batch's handles, checked to bind it still, rather than walk every item per drop; so a rekey of a whole collection, every handle dropped then upserted, costs in the engine and in the store's write what the collection's size does, not its square.
 
 #### Scenario: Measured
 - GIVEN mailboxes of 2,000 to 16,000 distinct messages, renumbered
@@ -166,7 +166,7 @@ A member no old placement resolves to by link id SHALL be named in the rekey's b
 A rekey listing a handle twice SHALL read only its first entry, its flags, link id, summary, sort key and revision alike, as a page does (pimdir SYNC §4). Mixing the two carried the first entry's flags under the last's identity and dropped the carried item `Deleted` (vectors/sync/210, R0).
 
 ### Requirement: A delivered create is landed as a page lands it
-A delivered create a member resolves to SHALL be landed as a page lands it (pimdir SYNC §6, §8), through the one landing a sync uses (`PimdirSync::land`): a `Superseded` drop of its provisional handle, its staged flags kept, its base the listed flags with the staged body, and `Created` reported (vectors/sync/203, R5).
+A delivered create a member resolves to SHALL be landed as a page lands it (pimdir SYNC §6, §8), through the one landing a sync uses (src/sync.rs, `land`): a `Superseded` drop of its provisional handle, its staged flags kept, its base the listed flags with the staged body, and `Created` reported (vectors/sync/203, R5).
 
 ### Requirement: A listed body is stored as a page stores it
 A body the listing carries, inline or persisted, SHALL be stored (`StoreObject`) in the rekey's batch: an arrival's becomes its body and its base's at `Full` (vectors/sync/211), a pull's as above (212), a conflict's as its diverging body (209), a landed create's as a page lands it (R8).

@@ -14,6 +14,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - Raised the minimum supported Rust version to 1.92, the one pimalaya-config needs under `pim`.
+- **BREAKING**: The five verbs are io-free coroutines, plain async functions: `pimdir_open`, `pimdir_mutate`, `pimdir_upgrade`, `pimdir_rekey` and `pimdir_sync` replace `PimdirOpen`, `PimdirMutate`, `PimdirUpgrade`, `PimdirRekey` and `PimdirSync`, their options moved to `PimdirMutateParams`, `PimdirUpgradeParams` and `PimdirSyncParams`. io-free is a dependency of every build.
+- **BREAKING**: The engine asks typed requests over two seams, `PimdirStoreSeam` (`PimdirCollectionLoad`, `PimdirObjectLookup`, `PimdirBodyVerify`, `PimdirBatchWrite`) and `PimdirRemoteSeam` (`PimdirCollectionEnumerate`, `PimdirItemFetch`, `PimdirChangePush`), composed as `PimdirEngine`.
+- **BREAKING**: `pimdir_sync` writes its report in the `PimdirSyncReport` its caller lends, where `PimdirSync::report` answered it.
+- **BREAKING**: `PimdirSourceStore::run` takes a function building the verb over an `Io<PimdirEngine>`, `serve` replaces `service` and answers store requests alone, and `prepare_sync` answers `PimdirSyncParams`.
+- **BREAKING**: `open_collection` and `upgrade` fail with an `Infallible` verb error, `sync` and `rekey` with a `PimdirListingError`.
+- **BREAKING**: The index's refresh is `search::refresh::pimdir_index_refresh`, answered through the requests of `PimdirIndexSeam`, where it was `PimdirIndexRefresh` with its yield and arg enums.
+- **BREAKING**: `PimdirSync::PUSH_CHUNK` and `PimdirSync::WRITE_CHUNK` became the constants `PIMDIR_SYNC_PUSH_CHUNK` and `PIMDIR_SYNC_WRITE_CHUNK`.
+
+### Removed
+
+- **BREAKING**: Removed `PimdirCoroutine`, `PimdirCoroutineState`, `PimdirYield`, `PimdirArg` and `PimdirArgError`, `PimdirMutateError::Arg` with its code `coroutine-arg`, and `PimdirError::Refresh`: io-free refuses an answer out of turn. The store on disk does not change.
 
 ## [1.0.0] - 2026-11-26
 

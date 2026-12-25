@@ -7,14 +7,14 @@ use io_pimdir::{
     mutate::PimdirMutation,
     placement::{PimdirFlags, PimdirHandle, PimdirStatus},
     remote::PimdirTier,
-    sync::{PimdirSync, PimdirSyncOptions},
+    sync::{PIMDIR_SYNC_PUSH_CHUNK, PimdirSyncOptions},
 };
 
 use crate::common::{Client, MemRemote};
 
 /// A partial second chunk: a run derives a full chunk plus this remainder.
 const EXTRA: usize = 3;
-const MEMBERS: usize = PimdirSync::PUSH_CHUNK + EXTRA;
+const MEMBERS: usize = PIMDIR_SYNC_PUSH_CHUNK + EXTRA;
 
 fn handle(index: usize) -> String {
     format!("{index:03}")
@@ -64,7 +64,7 @@ fn a_run_pushes_and_records_one_chunk_at_a_time() {
     assert_eq!(report.pushed, MEMBERS);
     assert_eq!(
         client.remote().push_batches,
-        [PimdirSync::PUSH_CHUNK, EXTRA],
+        [PIMDIR_SYNC_PUSH_CHUNK, EXTRA],
         "the changes must go out in chunks",
     );
     for index in 0..MEMBERS {

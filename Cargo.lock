@@ -499,7 +499,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#9d148f647e81f9846a3351a60282d9ee69a75654"
+source = "git+https://github.com/pimalaya/io-free?branch=master#1d9f95f58ca6794785e0e0cbd3f7a885db403be5"
 
 [[package]]
 name = "io-fs"
@@ -520,12 +520,13 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#de826dd6e4a183584190e6e768d20ea0c9ede2df"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#9d419b2fc720468434dfbc0116d672d2fa62639d"
 dependencies = [
  "chrono",
  "io-free",
  "io-process",
  "io-sasl",
+ "io-time",
  "mime-rs",
  "pimalaya-config",
  "secrecy",
@@ -575,17 +576,25 @@ dependencies = [
 [[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#183834693d7721172fbe35d4bd0618d2941750ce"
 dependencies = [
  "base64-codec",
  "hmac",
+ "io-free",
  "log",
  "pbkdf2",
  "secrecy",
  "sha2",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "io-time"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time?branch=master#ad30e3671b2cac869c5e5246cc66450e5eaa0f24"
+dependencies = [
+ "io-free",
 ]
 
 [[package]]
@@ -807,7 +816,7 @@ dependencies = [
 [[package]]
 name = "pimalaya-config"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#34a32133b2e612f7259f2757c549dab4cca665c6"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#a6cdb3e08bb593d84e895510a9efb4a3978cecc5"
 dependencies = [
  "io-env",
  "io-free",
