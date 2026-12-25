@@ -16,9 +16,10 @@ change: the-engine-on-io-free
 - [x] Gates: tests on every feature set of the CI, `cli` included, the no_std core, clippy, rustdoc; spec vectors; no v1 name left in src, tests or bench
 - [x] 9. delta.md folded into the spec, the names in passing of the other requirements updated, CHANGELOG.md, a log entry; the io-free patch in bench/Cargo.toml
 - [ ] a-host-supplies-only-io closed as superseded
-- [ ] calendula: the fixture of src/pimdir/client.rs:869 calls `write` (can land first)
-- [ ] io-pimdir coroutine-v2 pushed (owner)
-- [ ] 10. neverest on the branch: `[patch.crates-io]` for io-pimdir, src/sync/mod.rs, driver/reconcile.rs, driver/hydrate.rs, the test of src/msgraph/client/mail.rs
-- [ ] 11. Android on the branch: rust/src/offline.rs, rust/src/search/refresh.rs, rust/src/ffi/vector.rs; the sync vectors through the Java store; future sizes read on arm64
-- [ ] 12. Every other root linking io-pimdir patched to the same branch and relocked
+- [x] calendula: the fixture of src/pimdir/client.rs:869 calls `write` (can land first)
+- [x] io-pimdir coroutine-v2 pushed (owner)
+- [x] 10. neverest on the branch: `[patch.crates-io]` for io-pimdir, src/sync/mod.rs, driver/reconcile.rs, driver/hydrate.rs, the test of src/msgraph/client/mail.rs
+- [x] 11. Android on the branch: rust/src/offline.rs, rust/src/search/refresh.rs, rust/src/ffi/vector.rs; the sync vectors through the Java store
+- [ ] Android: future sizes read on arm64
+- [x] 12. Every other root linking io-pimdir patched to the same branch and relocked
 - [ ] After the merge, before 2.0.0: the CLI out of the crate, the migration guide, the suspected bugs, the version
