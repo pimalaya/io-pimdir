@@ -10,19 +10,22 @@
 //! read in the zone the indexer states. One item writes at most
 //! [`OCCURRENCES_MAX`] occurrences, and a rule is examined for at most
 //! [`PERIODS_MAX`] periods and walked for at most [`INSTANCES_MAX`]
-//! instances; an item a bound stops records its cut.
+//! instances; an item a bound stops records its cut. One of many such rules
+//! or series, which no bound stops, is given up past [`STEPS`] steps.
 //! What re-expands an item, and the rows the occurrences are written to,
 //! are the refresh's ([`refresh`](crate::search::refresh)).
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
+use core::iter;
 
 use ical::{
+    ical::Ical,
     recur::{
         IcalRecurDateTime, IcalRecurFreq, IcalRecurRule, expand::IcalRecurExpand,
         instant::IcalRecurTimeline, set::IcalRecurZone,
     },
     tree::cst::IcalCst,
-    tz::IcalTz,
+    tz::{IcalTz, IcalTzTransitions},
     tzdb,
     value::IcalValue,
 };
@@ -45,6 +48,17 @@ pub const PERIODS_MAX: i64 = 1_000_000;
 /// §7), each start the rule yields from its `DTSTART`, before the horizon
 /// or in it, whatever `COUNT` it states beyond them.
 pub const INSTANCES_MAX: usize = 10_000_000;
+
+/// What expanding one item takes at most, in ical-rs's steps, a few
+/// seconds: three times what one rule reaching both bounds takes.
+///
+/// The bounds of SEARCH §7 are a rule's, and an item may hold ten thousand
+/// rules or series. One taking more writes no occurrence and is cut before
+/// its first, none of its periods having been examined.
+const STEPS: u64 = 200_000_000;
+
+/// The cut of an item given up: before every occurrence there may be.
+const BEFORE_ALL: i64 = -62_135_596_800;
 
 /// The seconds a horizon has to move by before the index rolls it: a
 /// day, so a refresh re-expands at most once a day.
@@ -93,13 +107,31 @@ impl Horizon {
     /// IANA name. A rule's occurrences from its first unexamined period on
     /// are not written, and of the rest the first [`OCCURRENCES_MAX`] by
     /// start then end are. A resource no parser accepts, or a component
-    /// naming no `UID`, yields nothing.
+    /// naming no `UID`, yields nothing, and so does one taking more than
+    /// [`STEPS`], cut before its first occurrence.
     pub(crate) fn occurrences(&self, body: &[u8], zone: &str) -> Expansion {
         let Ok(cst) = IcalCst::parse(body) else {
             return (Vec::new(), None);
         };
-        let calendar = cst.decode();
 
+        self.occurrences_within(&cst.decode(), zone, STEPS)
+            .unwrap_or_else(|| (Vec::new(), Some(BEFORE_ALL)))
+    }
+
+    /// The occurrences of a calendar and its cut, `None` when they take more
+    /// than `steps`.
+    ///
+    /// The first of all its series are among the first of each, so no more
+    /// than a few times [`OCCURRENCES_MAX`] are held at once.
+    fn occurrences_within(
+        &self,
+        calendar: &Ical<'_>,
+        zone: &str,
+        mut steps: u64,
+    ) -> Option<Expansion> {
+        let steps = &mut steps;
+
+        let mut seen = BTreeSet::new();
         let mut uids: Vec<&str> = Vec::new();
         for component in &calendar.components {
             let item = matches!(
@@ -112,13 +144,13 @@ impl Horizon {
                 }
                 _ => None,
             });
-            if let Some(uid) = uid.filter(|uid| item && !uids.contains(uid)) {
+            if let Some(uid) = uid.filter(|uid| item && seen.insert(*uid)) {
                 uids.push(uid);
             }
         }
 
         let through = time::civil_from_days(self.end.div_euclid(86_400)).0 + 1;
-        let zones = tzdb::zones(&calendar.components, through);
+        let zones = tzdb::zones_within(&calendar.components, through, steps)?;
         let floating = |seconds: i64| match zone {
             FLOATING_ZONE => seconds,
             zone => calendar::iana(zone, seconds).unwrap_or(seconds),
@@ -127,17 +159,18 @@ impl Horizon {
         let mut occurrences = Vec::new();
         let mut cut: Option<i64> = None;
         for uid in uids {
-            let timeline = IcalRecurTimeline::of_uid(&calendar.components, uid, &zones);
-            let examined = self.examined(&timeline, &zones, &floating);
+            let timeline =
+                IcalRecurTimeline::of_uid_within(&calendar.components, uid, &zones, steps)?;
+            let examined = self.examined(&timeline, &zones, &floating, steps);
             if let Some(examined) = examined {
                 cut = Some(cut.map_or(examined, |cut| cut.min(examined)));
             }
 
-            let walked = timeline
-                .expand(
-                    examined.map_or(self.start, |examined| examined.min(self.start)) - DAY,
-                    examined.map_or(self.end, |examined| examined.min(self.end)) + DAY,
-                )
+            let mut walk = timeline.expand(
+                examined.map_or(self.start, |examined| examined.min(self.start)) - DAY,
+                examined.map_or(self.end, |examined| examined.min(self.end)) + DAY,
+            );
+            let walked = iter::from_fn(|| walk.next_within(steps))
                 .map(|instant| match instant.floating {
                     true => (floating(instant.start), floating(instant.end)),
                     false => (instant.start, instant.end),
@@ -146,6 +179,15 @@ impl Horizon {
                 .filter(|(start, _)| examined.is_none_or(|examined| *start < examined))
                 .take(OCCURRENCES_MAX + 1);
             occurrences.extend(walked);
+
+            if *steps == 0 {
+                return None;
+            }
+
+            if occurrences.len() > 8 * OCCURRENCES_MAX {
+                occurrences.sort_unstable();
+                occurrences.truncate(OCCURRENCES_MAX + 1);
+            }
         }
 
         occurrences.sort_unstable();
@@ -153,7 +195,7 @@ impl Horizon {
             cut = Some(cut.map_or(*start, |cut| cut.min(*start)));
         }
         occurrences.truncate(OCCURRENCES_MAX);
-        (occurrences, cut)
+        Some((occurrences, cut))
     }
 
     /// Whether an occurrence overlaps the horizon: it starts before the
@@ -174,16 +216,19 @@ impl Horizon {
         timeline: &IcalRecurTimeline,
         zones: &[IcalTz],
         floating: &impl Fn(i64) -> i64,
+        steps: &mut u64,
     ) -> Option<i64> {
         let set = timeline.set();
         let start = set.start?;
-        let instant = |local: IcalRecurDateTime| match &set.zone {
-            IcalRecurZone::Utc => local.seconds(),
-            IcalRecurZone::Tz(id) => match zones.iter().find(|zone| zone.id == *id) {
-                Some(zone) => zone.resolve(local).literal_instant(local),
-                None => floating(local.seconds()),
-            },
-            IcalRecurZone::Floating => floating(local.seconds()),
+        let mut zone = match &set.zone {
+            IcalRecurZone::Tz(id) => zones.iter().find(|zone| zone.id == *id),
+            _ => None,
+        }
+        .map(|zone| IcalTzTransitions::of_zone(zone.clone()));
+        let mut instant = |local: IcalRecurDateTime| match (&set.zone, &mut zone) {
+            (IcalRecurZone::Utc, _) => local.seconds(),
+            (_, Some(zone)) => zone.resolve(local).literal_instant(local),
+            (_, None) => floating(local.seconds()),
         };
 
         set.rules
@@ -191,17 +236,21 @@ impl Horizon {
             .filter_map(|rule| {
                 let unexamined = unexamined(rule, start);
                 let count = rule.count.map(|count| count as usize);
-                let walked = IcalRecurExpand::new(rule.clone(), start)
-                    .take_while(|at| {
-                        unexamined.is_none_or(|unexamined| *at < unexamined)
-                            && instant(*at) < self.end
-                    })
-                    .take(count.unwrap_or(usize::MAX))
-                    .take(INSTANCES_MAX + 1);
+                let end = IcalRecurDateTime::from_seconds(self.end + DAY);
+                let mut walk = IcalRecurExpand::new(rule.clone(), start);
+                walk.stop_after(unexamined.map_or(end, |unexamined| unexamined.min(end)));
+
                 let mut instances = 0;
-                for at in walked {
+                while let Some(at) = walk.next_within(steps) {
+                    if unexamined.is_some_and(|unexamined| at >= unexamined) {
+                        break;
+                    }
+                    let at = instant(at);
+                    if at >= self.end || count == Some(instances) {
+                        break;
+                    }
                     if instances == INSTANCES_MAX {
-                        return Some(instant(at));
+                        return Some(at);
                     }
                     instances += 1;
                 }
@@ -320,6 +369,51 @@ mod tests {
         assert_eq!(instant(&time::rfc3339(at)), Some(at));
         assert_eq!(instant("2026-08-20"), None);
         assert_eq!(instant("2026-08-20T12:00:00+02:00"), None);
+    }
+
+    /// A rule whose every instance an `EXRULE` removes yields nothing to
+    /// bound: it is walked to the horizon's end or to its millionth period,
+    /// never to the year 9999, in a zone changing every second as well.
+    #[test]
+    fn a_series_removing_its_every_instance_ends() {
+        let horizon = Horizon::around(time::unix(2026, 8, 20, 0, 0, 0));
+        let start = time::unix(2026, 8, 1, 0, 0, 0);
+        let removed = |at: &str, freq: &str| {
+            let rule = alloc::format!("FREQ={freq}\r\nEXRULE:FREQ={freq}");
+            let body = event(at, &rule);
+            horizon.occurrences(body.as_bytes(), FLOATING_ZONE)
+        };
+        let utc = ":20260801T000000Z";
+
+        assert_eq!(removed(utc, "DAILY"), (Vec::new(), None));
+        let cut = start + PERIODS_MAX * 60;
+        assert_eq!(removed(utc, "MINUTELY"), (Vec::new(), Some(cut)));
+
+        let zone = "BEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:STANDARD\r\n\
+             DTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0000\r\n\
+             RRULE:FREQ=SECONDLY\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
+        let rule = "FREQ=HOURLY\r\nEXRULE:FREQ=HOURLY";
+        let body = event(";TZID=X:20260801T000000", rule);
+        let body = body.replacen("BEGIN:VEVENT", &alloc::format!("{zone}BEGIN:VEVENT"), 1);
+        let (occurrences, cut) = horizon.occurrences(body.as_bytes(), FLOATING_ZONE);
+        assert_eq!((occurrences.len(), cut), (0, None));
+    }
+
+    /// An item taking more than its steps writes nothing, cut before every
+    /// occurrence, so a date query says it does not see all of it.
+    #[test]
+    fn an_item_out_of_steps_is_given_up() {
+        let horizon = Horizon::around(time::unix(2026, 8, 20, 0, 0, 0));
+        let within = |steps: u64| {
+            let body = event(":20260801T000000Z", "FREQ=DAILY");
+            let cst = IcalCst::parse(body.as_bytes()).unwrap();
+            horizon.occurrences_within(&cst.decode(), FLOATING_ZONE, steps)
+        };
+
+        assert_eq!(within(1_000), None);
+        let (occurrences, cut) = within(STEPS).unwrap();
+        assert_eq!((occurrences.len(), cut), (750, None));
+        assert_eq!(time::rfc3339(BEFORE_ALL), "0001-01-01T00:00:00Z");
     }
 
     /// The occurrence bound keeps the first by start and cuts at the start

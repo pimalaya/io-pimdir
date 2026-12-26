@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Fixed index.hits, the table the search index answers its counts from, being created under the umask, so readable by every user of the machine where its directory is: it is `0600`, as every file of a store.
 - Fixed a series counting its occurrences far (`COUNT` over 200 000) holding a calendar listing with a window: its count is read as none there, so it may be answered for a window it ended before, which the caller compares.
+- Fixed an event removing its own every occurrence (`RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY`) holding a refresh of the search index for ever, past any deadline. An item of thousands of rules or series is now given up after a few seconds, and an incomplete answer says so (`cut`).
 
 ## [1.0.0] - 2026-11-26
 
