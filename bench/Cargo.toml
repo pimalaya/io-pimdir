@@ -21,3 +21,6 @@ debug = false
 io-pimdir = { path = "..", default-features = false, features = ["client", "search", "indexer", "vendored"] }
 libc = { version = "0.2", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }

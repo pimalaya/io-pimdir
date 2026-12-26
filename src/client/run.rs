@@ -1,31 +1,40 @@
 //! # The runner
 //!
-//! Runs a verb to completion (SYNC §1): the storage yields are serviced
-//! by this store, the remote ones by the consumer's [`PimdirRemote`]. A
-//! runner of its own, one servicing the remote over JNI say, resumes the
-//! coroutine itself and hands the storage yields to [`service`].
+//! Runs a verb to completion (SYNC §1): the store's requests are served
+//! by this store, the remote's by the consumer's [`PimdirRemote`]. A
+//! runner of its own, one serving the remote over JNI say, pumps the verb
+//! itself and hands the store's requests to [`serve`].
 //!
-//! [`service`]: PimdirSourceStore::service
+//! [`serve`]: PimdirSourceStore::serve
 
-use core::{convert::Infallible, error, fmt};
+use core::{convert::Infallible, error, fmt, pin::pin};
 
 use alloc::vec::Vec;
+
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 
 use crate::{
     client::{PimdirError, PimdirRunning, PimdirSourceStore, write::Staging},
     collection::PimdirCollectionId,
-    coroutine::*,
-    load::PimdirLoaded,
-    mutate::{PimdirMutate, PimdirMutateError, PimdirMutateReport, PimdirMutation},
-    open::PimdirOpen,
-    placement::PimdirHandle,
-    rekey::{PimdirRekey, PimdirRekeyReport},
-    remote::{
-        PimdirEnumerate, PimdirEnumerated, PimdirFetchedItem, PimdirPushResult, PimdirRemote,
-        PimdirTier,
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirListingError,
+        PimdirRemoteOutput, PimdirRemoteYield, PimdirStoreOutput, PimdirStoreSeam,
+        PimdirStoreYield,
     },
-    sync::{PimdirSync, PimdirSyncOptions, PimdirSyncReport},
-    upgrade::{PimdirUpgrade, PimdirUpgradeOptions, PimdirUpgradeReport},
+    load::PimdirLoaded,
+    mutate::{
+        PimdirMutateError, PimdirMutateParams, PimdirMutateReport, PimdirMutation, pimdir_mutate,
+    },
+    open::pimdir_open,
+    placement::PimdirHandle,
+    rekey::{PimdirRekeyReport, pimdir_rekey},
+    remote::{PimdirRemote, PimdirTier},
+    sync::{PimdirSyncOptions, PimdirSyncParams, PimdirSyncReport, pimdir_sync},
+    upgrade::{PimdirUpgradeOptions, PimdirUpgradeParams, PimdirUpgradeReport, pimdir_upgrade},
 };
 
 /// Why a run stopped short of its report.
@@ -35,7 +44,7 @@ pub enum PimdirRunError<R, C> {
     Store(PimdirError),
     /// The remote seam failed.
     Remote(R),
-    /// The coroutine itself completed with an error.
+    /// The verb itself failed.
     Coroutine(C),
 }
 
@@ -60,42 +69,10 @@ impl<R, C> From<PimdirError> for PimdirRunError<R, C> {
     }
 }
 
-/// The remote an offline verb runs against: never asked anything.
-struct PimdirOffline;
-
-impl PimdirRemote for PimdirOffline {
-    type Error = Infallible;
-
-    fn enumerate(
-        &mut self,
-        _: &PimdirCollectionId,
-        _: PimdirEnumerate,
-    ) -> Result<PimdirEnumerated, Infallible> {
-        unreachable!("an offline verb never enumerates")
-    }
-
-    fn fetch(
-        &mut self,
-        _: &PimdirCollectionId,
-        _: Vec<PimdirHandle>,
-        _: PimdirTier,
-    ) -> Result<Vec<PimdirFetchedItem>, Infallible> {
-        unreachable!("an offline verb never fetches")
-    }
-
-    fn push(
-        &mut self,
-        _: &PimdirCollectionId,
-        _: Vec<crate::change::PimdirChange>,
-    ) -> Result<Vec<PimdirPushResult>, Infallible> {
-        unreachable!("an offline verb never pushes")
-    }
-}
-
 impl PimdirSourceStore {
     /// Counts a verb in flight until the guard drops, for a runner of its
-    /// own driving a coroutine through [`service`](Self::service): taken
-    /// before the first resume and held to the last, as [`run`](Self::run)
+    /// own pumping a verb through [`serve`](Self::serve): taken before
+    /// the first resume and held to the last, as [`run`](Self::run)
     /// holds it, so the collector never takes a body one chunk streamed
     /// and the next attaches (STORAGE §5).
     ///
@@ -107,79 +84,56 @@ impl PimdirSourceStore {
         self.store.lock.running()
     }
 
-    /// Services one storage yield, or hands a remote one back untouched.
-    pub fn service(
+    /// Answers one request of the store seam.
+    pub fn serve(
         &mut self,
-        yielded: PimdirYield,
-    ) -> Result<Result<PimdirArg, PimdirYield>, PimdirError> {
-        Ok(Ok(match yielded {
-            PimdirYield::WantsLoad {
-                collection,
-                selection,
-            } => PimdirArg::Load(self.load(&collection, &selection)?),
-            PimdirYield::WantsLookupObject(links) => {
-                PimdirArg::LookupObject(self.lookup_objects(&links)?)
+        request: PimdirStoreYield,
+    ) -> Result<PimdirStoreOutput<'static>, PimdirError> {
+        Ok(match request {
+            PimdirStoreYield::Load(params) => {
+                PimdirStoreOutput::Load(self.load(&params.collection, &params.selection)?)
             }
-            PimdirYield::WantsWrite(ops) => PimdirArg::Written(self.write(ops)?),
-            PimdirYield::WantsVerify(hashes) => PimdirArg::Verified(self.verify(&hashes)?),
-            remote => return Ok(Err(remote)),
-        }))
+            PimdirStoreYield::Lookup(links) => {
+                PimdirStoreOutput::Lookup(self.lookup_objects(&links)?)
+            }
+            PimdirStoreYield::Verify(hashes) => PimdirStoreOutput::Verify(self.verify(&hashes)?),
+            PimdirStoreYield::Write(ops) => PimdirStoreOutput::Write(self.write(ops)?),
+        })
     }
 
-    /// Runs a coroutine to completion through this store and `remote`.
+    /// Runs a verb to completion through this store and `remote`, `engine`
+    /// building it over the token it is handed.
     ///
     /// The verb counts as in flight for the whole run, so the collector
     /// never takes a body one chunk streamed and the next attaches
-    /// (STORAGE §5).
-    pub fn run<C, T, E, R>(
+    /// (STORAGE §5). It is dropped at the first failure of either seam,
+    /// what landed staying.
+    pub fn run<F, Fut, T, E, R>(
         &mut self,
-        mut coroutine: C,
+        engine: F,
         remote: &mut R,
     ) -> Result<T, PimdirRunError<R::Error, E>>
     where
-        C: PimdirCoroutine<Yield = PimdirYield, Return = Result<T, E>>,
+        F: FnOnce(Io<PimdirEngine>) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
         R: PimdirRemote,
     {
         let _running = self.running();
-        let mut arg: Option<PimdirArg> = None;
+        let engine = pin!(engine(Io::new()));
+        let mut pump = Pump::<PimdirEngine, _, _>::new(engine, ReadBufferNone::default());
 
         loop {
-            let yielded = match coroutine.resume(arg.take()) {
-                PimdirCoroutineState::Complete(Ok(out)) => return Ok(out),
-                PimdirCoroutineState::Complete(Err(err)) => {
-                    return Err(PimdirRunError::Coroutine(err));
-                }
-                PimdirCoroutineState::Yielded(yielded) => yielded,
+            let (request, answer) = match pump.resume() {
+                PumpState::Complete(out) => return out.map_err(PimdirRunError::Coroutine),
+                PumpState::Yielded { request, answer } => (request, answer),
             };
-
-            arg = Some(match self.service(yielded)? {
-                Ok(arg) => arg,
-                Err(PimdirYield::WantsEnumerate {
-                    collection,
-                    request,
-                }) => PimdirArg::Enumerate(
-                    remote
-                        .enumerate(&collection, request)
-                        .map_err(PimdirRunError::Remote)?,
+            answer.reply(match request {
+                PimdirEngineYield::Store(request) => {
+                    PimdirEngineOutput::Store(self.serve(request)?)
+                }
+                PimdirEngineYield::Remote(request) => PimdirEngineOutput::Remote(
+                    serve_remote(remote, request).map_err(PimdirRunError::Remote)?,
                 ),
-                Err(PimdirYield::WantsFetch {
-                    collection,
-                    handles,
-                    tier,
-                }) => PimdirArg::Fetch(
-                    remote
-                        .fetch(&collection, handles, tier)
-                        .map_err(PimdirRunError::Remote)?,
-                ),
-                Err(PimdirYield::WantsPush {
-                    collection,
-                    changes,
-                }) => PimdirArg::Push(
-                    remote
-                        .push(&collection, changes)
-                        .map_err(PimdirRunError::Remote)?,
-                ),
-                Err(_) => unreachable!("a storage yield is serviced above"),
             });
         }
     }
@@ -188,8 +142,11 @@ impl PimdirSourceStore {
     pub fn open_collection(
         &mut self,
         collection: impl Into<PimdirCollectionId>,
-    ) -> Result<PimdirLoaded, PimdirRunError<Infallible, PimdirArgError>> {
-        self.run(PimdirOpen::new(collection), &mut PimdirOffline)
+    ) -> Result<PimdirLoaded, PimdirRunError<Infallible, Infallible>> {
+        self.run_offline(
+            async |io| Ok(pimdir_open(io, collection.into()).await),
+            None,
+        )
     }
 
     /// Raises `handles` in `collection` to `tier`, linking bodies the
@@ -203,9 +160,10 @@ impl PimdirSourceStore {
         tier: PimdirTier,
         opts: PimdirUpgradeOptions,
         remote: &mut R,
-    ) -> Result<PimdirUpgradeReport, PimdirRunError<R::Error, PimdirArgError>> {
-        let upgrade = PimdirUpgrade::new(collection, handles, tier).options(opts);
-        self.run(upgrade, remote)
+    ) -> Result<PimdirUpgradeReport, PimdirRunError<R::Error, Infallible>> {
+        let mut params = PimdirUpgradeParams::new(collection, handles, tier);
+        params.options = opts;
+        self.run(async |io| Ok(pimdir_upgrade(io, params).await), remote)
     }
 
     /// Stages a local edit with no network (SYNC §7).
@@ -229,38 +187,46 @@ impl PimdirSourceStore {
         let staging = mutation
             .create_target()
             .and_then(|target| Staging::of(&self.source, &self.source, target, &sources));
-        let mut mutate = PimdirMutate::new(collection, mutation)
-            .syncs_target(sources.contains(&self.source.0))
-            .target_synced(!sources.is_empty());
-        let Some(staging) = staging else {
-            return self.run(mutate, &mut PimdirOffline);
-        };
+        let mut params = PimdirMutateParams::new(collection, mutation);
+        params.syncs_target = sources.contains(&self.source.0);
+        params.target_synced = !sources.is_empty();
+        self.run_offline(|io| pimdir_mutate(io, params), staging.as_ref())
+    }
 
+    /// Runs a verb asking no remote, the loads of `staging`'s target and
+    /// the writes made as the source it stages under.
+    fn run_offline<F, Fut, T, E>(
+        &mut self,
+        engine: F,
+        staging: Option<&Staging>,
+    ) -> Result<T, PimdirRunError<Infallible, E>>
+    where
+        F: FnOnce(Io<PimdirStoreSeam>) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let _running = self.running();
-        let mut arg: Option<PimdirArg> = None;
-        loop {
-            let yielded = match mutate.resume(arg.take()) {
-                PimdirCoroutineState::Complete(Ok(report)) => return Ok(report),
-                PimdirCoroutineState::Complete(Err(err)) => {
-                    return Err(PimdirRunError::Coroutine(err));
-                }
-                PimdirCoroutineState::Yielded(yielded) => yielded,
-            };
+        let engine = pin!(engine(Io::new()));
+        let mut pump = Pump::<PimdirStoreSeam, _, _>::new(engine, ReadBufferNone::default());
 
-            arg = Some(match yielded {
-                PimdirYield::WantsLoad {
-                    collection,
-                    selection,
-                } if collection == staging.target => {
-                    PimdirArg::Load(self.load_as(&staging.source, &collection, &selection)?)
+        loop {
+            let (request, answer) = match pump.resume() {
+                PumpState::Complete(out) => return out.map_err(PimdirRunError::Coroutine),
+                PumpState::Yielded { request, answer } => (request, answer),
+            };
+            answer.reply(match (request, staging) {
+                (PimdirStoreYield::Load(params), Some(staging))
+                    if params.collection == staging.target =>
+                {
+                    PimdirStoreOutput::Load(self.load_as(
+                        &staging.source,
+                        &params.collection,
+                        &params.selection,
+                    )?)
                 }
-                PimdirYield::WantsWrite(ops) => {
-                    PimdirArg::Written(self.write_staged(ops, Some(&staging))?)
+                (PimdirStoreYield::Write(ops), Some(staging)) => {
+                    PimdirStoreOutput::Write(self.write_staged(ops, Some(staging))?)
                 }
-                yielded => match self.service(yielded)? {
-                    Ok(arg) => arg,
-                    Err(_) => unreachable!("an offline verb never asks the remote"),
-                },
+                (request, _) => self.serve(request)?,
             });
         }
     }
@@ -273,38 +239,39 @@ impl PimdirSourceStore {
     /// reading as a resurrection beside another source. Whether the
     /// remote's checkpoint is bound to a scope is the remote's own
     /// [`PimdirRemote::scope_bound`], and the heads it lists while a round
-    /// is open its own [`PimdirRemote::heads`]. A bounded scope on a collection of
-    /// another kind than mail is refused, naming the kind
+    /// is open its own [`PimdirRemote::heads`]. A bounded scope on a
+    /// collection of another kind than mail is refused, naming the kind
     /// ([`PimdirError::Scope`]), and a bound in another shape than a
     /// summary `date` ([`PimdirError::ScopeBound`]).
     ///
     /// The pages that landed before a remote failure stay landed; a
-    /// runner wanting their report drives [`PimdirSync`] itself and reads
-    /// [`PimdirSync::report`].
+    /// runner wanting their report [`run`](Self::run)s [`pimdir_sync`]
+    /// itself and reads the report it lent.
     pub fn sync<R: PimdirRemote>(
         &mut self,
         collection: impl Into<PimdirCollectionId>,
         opts: PimdirSyncOptions,
         remote: &mut R,
-    ) -> Result<PimdirSyncReport, PimdirRunError<R::Error, PimdirArgError>> {
-        let coroutine = self
-            .prepare_sync(collection, opts, remote.scope_bound())?
-            .heads(remote.heads());
-        self.run(coroutine, remote)
+    ) -> Result<PimdirSyncReport, PimdirRunError<R::Error, PimdirListingError>> {
+        let mut params = self.prepare_sync(collection, opts, remote.scope_bound())?;
+        params.heads = remote.heads();
+        let mut report = PimdirSyncReport::default();
+        self.run(|io| pimdir_sync(io, params, &mut report), remote)?;
+        Ok(report)
     }
 
-    /// The sync coroutine [`sync`](Self::sync) runs, for a runner of its
-    /// own: the scope checked against the collection's kind, and the
-    /// coroutine told whether other sources bind the collection and
-    /// whether the remote's checkpoint is bound to a scope. A runner of
-    /// its own tells it the heads its remote lists with
-    /// [`PimdirSync::heads`], none otherwise.
+    /// The params [`sync`](Self::sync) runs [`pimdir_sync`] on, for a
+    /// runner of its own: the scope checked against the collection's kind,
+    /// and whether other sources bind the collection and whether the
+    /// remote's checkpoint is bound to a scope stated. A runner of its own
+    /// states the heads its remote lists in [`PimdirSyncParams::heads`],
+    /// none otherwise.
     pub fn prepare_sync(
         &self,
         collection: impl Into<PimdirCollectionId>,
         opts: PimdirSyncOptions,
         scope_bound: bool,
-    ) -> Result<PimdirSync, PimdirError> {
+    ) -> Result<PimdirSyncParams, PimdirError> {
         let collection = collection.into();
         if let Some(bound) = opts.scope.malformed_bound() {
             return Err(PimdirError::ScopeBound(bound.into()));
@@ -324,9 +291,10 @@ impl PimdirSourceStore {
             .iter()
             .any(|source| *source != self.source.0);
 
-        Ok(PimdirSync::new(collection, opts)
-            .beside_other_sources(beside_others)
-            .scope_bound(scope_bound))
+        let mut params = PimdirSyncParams::new(collection, opts);
+        params.beside_others = beside_others;
+        params.scope_bound = scope_bound;
+        Ok(params)
     }
 
     /// Rebuilds a collection onto a new handle space, by link id (SYNC §8).
@@ -341,8 +309,28 @@ impl PimdirSourceStore {
         collection: impl Into<PimdirCollectionId>,
         accept_absences: bool,
         remote: &mut R,
-    ) -> Result<PimdirRekeyReport, PimdirRunError<R::Error, PimdirArgError>> {
-        let rekey = PimdirRekey::new(collection).accept_absences(accept_absences);
-        self.run(rekey, remote)
+    ) -> Result<PimdirRekeyReport, PimdirRunError<R::Error, PimdirListingError>> {
+        let collection = collection.into();
+        self.run(|io| pimdir_rekey(io, collection, accept_absences), remote)
     }
+}
+
+/// Answers one request of the remote seam.
+fn serve_remote<R: PimdirRemote>(
+    remote: &mut R,
+    request: PimdirRemoteYield,
+) -> Result<PimdirRemoteOutput<'static>, R::Error> {
+    Ok(match request {
+        PimdirRemoteYield::Enumerate(params) => {
+            PimdirRemoteOutput::Enumerate(remote.enumerate(&params.collection, params.request)?)
+        }
+        PimdirRemoteYield::Fetch(params) => PimdirRemoteOutput::Fetch(remote.fetch(
+            &params.collection,
+            params.handles,
+            params.tier,
+        )?),
+        PimdirRemoteYield::Push(params) => {
+            PimdirRemoteOutput::Push(remote.push(&params.collection, params.changes)?)
+        }
+    })
 }

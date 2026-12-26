@@ -13,14 +13,22 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    pin::pin,
 };
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::{PimdirChange, PimdirChangeKind},
     client::{PimdirSourceStore, PimdirStore, blobs::PimdirBlobs, producer::PimdirProducer},
     codec,
     collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCursor, PimdirScope},
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+    },
     hash,
     mutate::PimdirMutation,
     object::{PimdirHash, PimdirObject},
@@ -38,6 +46,7 @@ use io_pimdir::{
     },
     sync::{
         PimdirConflictPolicy, PimdirParked, PimdirPushRights, PimdirSyncEvent, PimdirSyncOptions,
+        PimdirSyncParams, PimdirSyncReport, pimdir_sync,
     },
 };
 use rusqlite::{Connection, named_params, params};
@@ -943,6 +952,48 @@ fn event_json(event: &PimdirSyncEvent) -> Value {
     json!({ "kind": kind, "handle": handle.0 })
 }
 
+/// Runs a sync here rather than through the store's runner, so the report
+/// of the pages that landed before an interruption is read all the same
+/// (SYNC §5); whether the engine itself failed.
+fn sync(
+    store: &mut PimdirSourceStore,
+    remote: &mut Scripted,
+    params: PimdirSyncParams,
+    report: &mut PimdirSyncReport,
+) -> bool {
+    let engine = pin!(pimdir_sync(Io::<PimdirEngine>::new(), params, report));
+    let mut pump = Pump::<PimdirEngine, _, _>::new(engine, ReadBufferNone::default());
+    loop {
+        let (request, answer) = match pump.resume() {
+            PumpState::Complete(out) => return out.is_err(),
+            PumpState::Yielded { request, answer } => (request, answer),
+        };
+        let request = match request {
+            PimdirEngineYield::Store(request) => {
+                answer.reply(PimdirEngineOutput::Store(store.serve(request).unwrap()));
+                continue;
+            }
+            PimdirEngineYield::Remote(request) => request,
+        };
+        answer.reply(PimdirEngineOutput::Remote(match request {
+            PimdirRemoteYield::Enumerate(params) => {
+                match remote.enumerate(&params.collection, params.request) {
+                    Ok(listed) => PimdirRemoteOutput::Enumerate(listed),
+                    Err(_) => return false,
+                }
+            }
+            PimdirRemoteYield::Fetch(params) => PimdirRemoteOutput::Fetch(
+                remote
+                    .fetch(&params.collection, params.handles, params.tier)
+                    .unwrap(),
+            ),
+            PimdirRemoteYield::Push(params) => {
+                PimdirRemoteOutput::Push(remote.push(&params.collection, params.changes).unwrap())
+            }
+        }));
+    }
+}
+
 /// Runs one case's verb.
 fn run(store: &mut PimdirSourceStore, case: &Value, remote: &mut Scripted) -> Ran {
     let run = &case["run"];
@@ -952,44 +1003,12 @@ fn run(store: &mut PimdirSourceStore, case: &Value, remote: &mut Scripted) -> Ra
     let mut unlisted = 0;
     let events = match run["verb"].as_str().unwrap() {
         "sync" => {
-            // NOTE: driven here rather than through the store's runner, so
-            // the report of the pages that landed before an interruption
-            // is read all the same (SYNC §5).
-            let mut sync = store
+            let mut params = store
                 .prepare_sync(collection, options(&run["options"]), remote.scope_bound())
-                .unwrap()
-                .heads(remote.heads());
-            let mut arg = None;
-            let report = loop {
-                let yielded = match sync.resume(arg.take()) {
-                    PimdirCoroutineState::Complete(Ok(report)) => break report,
-                    PimdirCoroutineState::Complete(Err(_)) => {
-                        failed = true;
-                        break sync.report().clone();
-                    }
-                    PimdirCoroutineState::Yielded(yielded) => yielded,
-                };
-                arg = Some(match store.service(yielded).unwrap() {
-                    Ok(arg) => arg,
-                    Err(PimdirYield::WantsEnumerate {
-                        collection,
-                        request,
-                    }) => match remote.enumerate(&collection, request) {
-                        Ok(answer) => PimdirArg::Enumerate(answer),
-                        Err(_) => break sync.report().clone(),
-                    },
-                    Err(PimdirYield::WantsFetch {
-                        collection,
-                        handles,
-                        tier,
-                    }) => PimdirArg::Fetch(remote.fetch(&collection, handles, tier).unwrap()),
-                    Err(PimdirYield::WantsPush {
-                        collection,
-                        changes,
-                    }) => PimdirArg::Push(remote.push(&collection, changes).unwrap()),
-                    Err(_) => unreachable!("a storage yield is serviced"),
-                });
-            };
+                .unwrap();
+            params.heads = remote.heads();
+            let mut report = PimdirSyncReport::default();
+            failed = sync(store, remote, params, &mut report);
             parked = report.parked;
             unlisted = report.unlisted;
             report.events

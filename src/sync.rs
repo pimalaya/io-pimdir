@@ -40,6 +40,7 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::io::Io;
 use log::{debug, trace};
 
 use crate::{
@@ -48,7 +49,10 @@ use crate::{
         PimdirCheckpoint, PimdirCollectionId, PimdirCoverage, PimdirCursor, PimdirRound,
         PimdirScope,
     },
-    coroutine::*,
+    coroutine::{
+        PimdirListingError, PimdirRemoteIo, PimdirStoreIo, PimdirWritten, batch_write, body_verify,
+        change_push, collection_enumerate, collection_load,
+    },
     load::{PimdirBindingRefusal, PimdirLoadSelection, PimdirLoaded},
     object::PimdirHash,
     placement::{
@@ -162,8 +166,8 @@ pub(crate) enum PimdirVerdict {
 /// A local delete the source's rights forbid follows no option (SYNC §5):
 /// it is held when the item has another binding, whose source pushes the
 /// delete, and reverted when this binding is its last, which
-/// [`beside_other_sources`](PimdirSync::beside_other_sources) tells the
-/// coroutine from what the store knows.
+/// [`PimdirSyncParams::beside_others`] tells the engine from what the store
+/// knows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PimdirSyncOptions {
     /// The master push switch: when false the source is read-only.
@@ -390,8 +394,132 @@ impl PimdirSyncReport {
     }
 }
 
-/// I/O-free SYNC coroutine.
-pub struct PimdirSync {
+/// How many changes one push chunk holds.
+///
+/// Each chunk's outcomes are recorded before the next is pushed, so an
+/// interrupted run replays at most this many. It bounds a crash window,
+/// not throughput, hence an engine constant.
+pub const PIMDIR_SYNC_PUSH_CHUNK: usize = 64;
+
+/// How many storage writes one batch holds before the merge hands it over.
+///
+/// Bounds memory rather than a crash window: a lost batch costs a free
+/// re-merge. A floor, not a ceiling, since it never cuts through the
+/// writes of one candidate. Above a page of 1,000 new members (two writes
+/// each, plus the round's), so such a page lands in one transaction as
+/// pimdir GUIDE §10 writes it; the page's bodies are held already, so the
+/// batch adds no memory of its own.
+pub const PIMDIR_SYNC_WRITE_CHUNK: usize = 4096;
+
+/// What a sync runs on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirSyncParams {
+    /// The collection reconciled.
+    pub collection: PimdirCollectionId,
+    /// The owner's options for this run.
+    pub options: PimdirSyncOptions,
+    /// Whether other sources bind the collection, `false` by default: a
+    /// delete the rights forbid is then held rather than reverted (SYNC
+    /// §5), since beside another source a reverted one would read as a
+    /// resurrection there. The std client answers it from the store's
+    /// bindings.
+    pub beside_others: bool,
+    /// Whether the connector's checkpoint is bound to the scope it was
+    /// made under (SYNC §4,
+    /// [`PimdirRemote::scope_bound`](crate::remote::PimdirRemote::scope_bound)),
+    /// `true` by default: one bound to none widens a scope by listing only
+    /// the band its coverage lacks, keeping its checkpoint.
+    pub scope_bound: bool,
+    /// The heads the connector lists (SYNC §4,
+    /// [`PimdirRemote::heads`](crate::remote::PimdirRemote::heads)), none
+    /// by default: a run resuming an open round lists its head first, so
+    /// what arrived since the round began shows before the round closes.
+    pub heads: PimdirHeads,
+}
+
+impl PimdirSyncParams {
+    /// The params reconciling `collection` under `options`.
+    pub fn new(collection: impl Into<PimdirCollectionId>, options: PimdirSyncOptions) -> Self {
+        Self {
+            collection: collection.into(),
+            options,
+            beside_others: false,
+            scope_bound: true,
+            heads: PimdirHeads::NONE,
+        }
+    }
+}
+
+/// Reconciles one collection with its remote (SYNC §5).
+///
+/// It asks the store for the source's sync state, then for each page: the
+/// remote for the listing, the store for what the merge reads, a write per
+/// full batch, and per chunk of pushes the store for the bodies they
+/// upload, the remote for the push, and the write recording its outcomes.
+/// A last write with nothing to apply is not asked for: a delta that found
+/// nothing, its checkpoint unmoved, takes no transaction.
+///
+/// `report` starts over at the first poll and tells what the run did so
+/// far, whole once it completes. It is the caller's, so a host whose
+/// remote failed between two pages drops the run and reads there what the
+/// pages that landed did: what landed stays (SYNC §5).
+pub async fn pimdir_sync<V: PimdirStoreIo + PimdirRemoteIo>(
+    io: Io<V>,
+    params: PimdirSyncParams,
+    report: &mut PimdirSyncReport,
+) -> Result<(), PimdirListingError> {
+    debug!(
+        "sync collection {} (push={}, scope={:?})",
+        params.collection.as_str(),
+        params.options.push,
+        params.options.scope,
+    );
+    *report = PimdirSyncReport::default();
+    let mut run = SyncRun::new(params, report);
+
+    debug!("load the sync state from storage");
+    let selection = PimdirLoadSelection::Handles(Vec::new());
+    let loaded = collection_load(io, &run.collection, selection).await;
+    run.start(loaded);
+
+    loop {
+        let page = run.list(io).await?;
+        let selection = run.take_page(page)?;
+        let loaded = collection_load(io, &run.collection, selection).await;
+        run.absorb_load(loaded);
+
+        let hints = run.hints();
+        if run.partial() && !hints.is_empty() {
+            debug!("check {} listed hints against the collection", hints.len());
+            let selection = PimdirLoadSelection::Links(hints);
+            let loaded = collection_load(io, &run.collection, selection).await;
+            run.absorb_load(loaded);
+        }
+
+        run.open_merge();
+        while run.merge_page() {
+            run.write(io).await;
+        }
+        run.push(io).await;
+
+        if !run.next_page() {
+            break;
+        }
+    }
+
+    debug!(
+        "sync done: {} pulled, {} pushed, {} refreshed, {} conflicts, {} rejected",
+        run.report.pulled,
+        run.report.pushed,
+        run.report.refreshed,
+        run.report.conflicts,
+        run.report.rejected,
+    );
+    Ok(())
+}
+
+/// The state of one sync.
+pub(crate) struct SyncRun<'a> {
     collection: PimdirCollectionId,
     opts: PimdirSyncOptions,
     /// Whether the collection is bound by other sources too, which decides
@@ -467,49 +595,20 @@ pub struct PimdirSync {
     /// The refusals standing on the source's loaded bindings, by handle: a
     /// change derived under the key one names is held (SYNC §5).
     refused: BTreeMap<PimdirHandle, PimdirBindingRefusal>,
-    /// The chunk awaiting the verification of the bodies it uploads.
-    chunk: Vec<PimdirChange>,
     /// The events of the writes not answered yet, reported once the write
     /// recording them committed (SYNC §5).
     unwritten: Vec<PimdirSyncEvent>,
-    report: PimdirSyncReport,
-    state: State,
+    report: &'a mut PimdirSyncReport,
 }
 
-impl PimdirSync {
-    /// How many changes one push chunk holds.
-    ///
-    /// Each chunk's outcomes are recorded before the next is pushed, so
-    /// an interrupted run replays at most this many. It bounds a crash
-    /// window, not throughput, hence an engine constant.
-    pub const PUSH_CHUNK: usize = 64;
-
-    /// How many storage writes one batch holds before the merge hands it over.
-    ///
-    /// Bounds memory rather than a crash window: a lost batch costs a free
-    /// re-merge. A floor, not a ceiling, since it never cuts through the
-    /// writes of one candidate. Above a page of 1,000 new members (two
-    /// writes each, plus the round's), so such a page lands in one
-    /// transaction as pimdir GUIDE §10 writes it; the page's bodies are held
-    /// already, so the batch adds no memory of its own.
-    pub const WRITE_CHUNK: usize = 4096;
-
-    /// Creates a coroutine that reconciles `collection`.
-    pub fn new(collection: impl Into<PimdirCollectionId>, opts: PimdirSyncOptions) -> Self {
-        let collection = collection.into();
-        debug!(
-            "sync collection {} (push={}, scope={:?})",
-            collection.as_str(),
-            opts.push,
-            opts.scope,
-        );
-
+impl<'a> SyncRun<'a> {
+    fn new(params: PimdirSyncParams, report: &'a mut PimdirSyncReport) -> Self {
         Self {
-            collection,
-            opts,
-            beside_others: false,
-            scope_bound: true,
-            heads: PimdirHeads::NONE,
+            collection: params.collection,
+            opts: params.options,
+            beside_others: params.beside_others,
+            scope_bound: params.scope_bound,
+            heads: params.heads,
             head: None,
             checkpoint: None,
             coverage: None,
@@ -535,47 +634,24 @@ impl PimdirSync {
             in_flight: BTreeMap::new(),
             in_flight_keys: BTreeMap::new(),
             refused: BTreeMap::new(),
-            chunk: Vec::new(),
             unwritten: Vec::new(),
-            report: PimdirSyncReport::default(),
-            state: State::Start,
+            report,
         }
     }
 
-    /// Tells the coroutine whether other sources bind the collection, so
-    /// a delete the rights forbid is held rather than reverted (SYNC §5):
-    /// reverted beside another source it would read as a resurrection
-    /// there. The std client answers it from the store's bindings.
-    pub fn beside_other_sources(mut self, beside: bool) -> Self {
-        self.beside_others = beside;
-        self
-    }
-
-    /// Tells the coroutine whether the connector's checkpoint is bound to
-    /// the scope it was made under (SYNC §4,
-    /// [`PimdirRemote::scope_bound`](crate::remote::PimdirRemote::scope_bound)):
-    /// one bound to none widens a scope by listing only the band its
-    /// coverage lacks, keeping its checkpoint. Bound by default.
-    pub fn scope_bound(mut self, bound: bool) -> Self {
-        self.scope_bound = bound;
-        self
-    }
-
-    /// Tells the coroutine which heads the connector lists (SYNC §4,
-    /// [`PimdirRemote::heads`](crate::remote::PimdirRemote::heads)): a run
-    /// resuming an open round lists its head first, so what arrived since
-    /// the round began shows before the round closes. None by default.
-    pub fn heads(mut self, heads: PimdirHeads) -> Self {
-        self.heads = heads;
-        self
-    }
-
-    /// What the run did so far, whole once it completes.
+    /// Takes the source's sync state in and chooses the listing.
     ///
-    /// A runner whose remote failed between two pages reads here what
-    /// the pages that landed did: what landed stays (SYNC §5).
-    pub fn report(&self) -> &PimdirSyncReport {
-        &self.report
+    /// A run resuming the open round lists its head first (SYNC §5); one
+    /// opening a round has none to list.
+    fn start(&mut self, loaded: PimdirLoaded) {
+        self.checkpoint = loaded.checkpoint;
+        self.coverage = loaded.coverage;
+        self.round_open = loaded.round.is_some();
+        self.plan = self.choose(loaded.round.as_ref());
+        self.head = match (&self.plan, &loaded.round) {
+            (Plan::Round(plan), Some(round)) if !plan.open => self.head_of(round),
+            _ => None,
+        };
     }
 
     /// Chooses the listing (SYNC §5): the open round resumed when it
@@ -655,14 +731,13 @@ impl PimdirSync {
         }
     }
 
-    /// Asks the connector for the next page of the planned listing, the
-    /// open round's head first when the run lists one.
-    fn enumerate(
-        &mut self,
-    ) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        let request = match (&self.head, &self.plan) {
-            // NOTE: checked against the scope the run asks for, not the
-            // band a band round lists (SYNC §5).
+    /// What the connector is asked next: the open round's head first when
+    /// the run lists one, else the next page of the planned listing.
+    ///
+    /// A head is checked against the scope the run asks for, not the band
+    /// a band round lists (SYNC §5).
+    fn request(&self) -> PimdirEnumerate {
+        match (&self.head, &self.plan) {
             (Some(head), _) => PimdirEnumerate {
                 listing: PimdirListing::Head(head.clone()),
                 scope: self.opts.scope.clone(),
@@ -678,57 +753,74 @@ impl PimdirSync {
                 },
                 scope: round.scope.clone(),
             },
-        };
+        }
+    }
 
-        trace!("enumerate {request:?}");
-        self.state = State::Enumerating;
-        PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate {
-            collection: self.collection.clone(),
-            request,
-        })
+    /// Lists one page of the planned listing, asking again for each answer
+    /// changing the plan rather than giving a page.
+    ///
+    /// A head is refused by its own answer; one refused as a cursor is read
+    /// as such all the same.
+    async fn list<V: PimdirRemoteIo>(
+        &mut self,
+        io: Io<V>,
+    ) -> Result<PimdirRemoteSnapshot, PimdirListingError> {
+        loop {
+            let request = self.request();
+            trace!("enumerate {request:?}");
+            let listed = collection_enumerate(io, &self.collection, request).await;
+            let headed = self.head.is_some();
+            match listed {
+                PimdirEnumerated::Page(page) => return Ok(page),
+                PimdirEnumerated::HeadRejected | PimdirEnumerated::CursorRejected if headed => {
+                    debug!("head position rejected, restart the round over the scope");
+                    self.head = None;
+                    self.reopen();
+                }
+                PimdirEnumerated::NoHead if headed => {
+                    debug!("the connector lists no head, resume the round");
+                    self.head = None;
+                }
+                PimdirEnumerated::CursorRejected => self.restart()?,
+                PimdirEnumerated::HeadRejected | PimdirEnumerated::NoHead => {
+                    return Err(PimdirListingError::Unexpected);
+                }
+            }
+        }
     }
 
     /// Restarts the round under a new id from its first page, its cursor
     /// rejected (SYNC §5), or opens one where a delta's checkpoint was.
-    fn restart(&mut self) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        // NOTE: a round under a new id names afresh what it lists.
-        self.named = false;
+    fn restart(&mut self) -> Result<(), PimdirListingError> {
         match &mut self.plan {
             Plan::Round(round) if round.cursor.is_some() => {
                 debug!("cursor rejected, restart the round");
                 round.cursor = None;
                 round.open = true;
                 round.started_at = None;
+                self.named = false;
+                Ok(())
             }
-            Plan::Round(_) => {
-                return PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg));
-            }
+            Plan::Round(_) => Err(PimdirListingError::Unexpected),
             Plan::Delta(_) => {
                 debug!("checkpoint rejected, open a round over the scope");
-                let scope = self.opts.scope.clone();
-                self.plan = Plan::Round(RoundPlan {
-                    span: scope.clone(),
-                    scope,
-                    band: false,
-                    cursor: None,
-                    checkpoint: None,
-                    open: true,
-                    started_at: None,
-                });
+                self.reopen();
+                Ok(())
             }
         }
-
-        self.enumerate()
     }
 
-    /// Restarts the round over the scope the run asks for, never a band,
-    /// the source having refused the position its head listed from: the
-    /// checkpoint the round would close with is void (SYNC §5).
-    fn head_rejected(
-        &mut self,
-    ) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        debug!("head position rejected, restart the round over the scope");
-        self.head = None;
+    /// Plans a new round over the scope the run asks for, never a band: the
+    /// position a delta, or the head of an open round, listed from being
+    /// refused, the checkpoint such a round would close with is void (SYNC
+    /// §5). A round under a new id names afresh what it lists.
+    fn reopen(&mut self) {
+        self.named = false;
+        self.open_scope();
+    }
+
+    /// Plans a new round over the scope the run asks for.
+    fn open_scope(&mut self) {
         let scope = self.opts.scope.clone();
         self.plan = Plan::Round(RoundPlan {
             span: scope.clone(),
@@ -739,8 +831,6 @@ impl PimdirSync {
             open: true,
             started_at: None,
         });
-        self.named = false;
-        self.enumerate()
     }
 
     /// Takes a page in: what it is, and the load naming it needs (SYNC
@@ -751,7 +841,7 @@ impl PimdirSync {
     fn take_page(
         &mut self,
         snapshot: PimdirRemoteSnapshot,
-    ) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
+    ) -> Result<PimdirLoadSelection, PimdirListingError> {
         let PimdirRemoteSnapshot {
             mut items,
             vanished,
@@ -789,30 +879,19 @@ impl PimdirSync {
             // lists, so it is refused before its write.
             (None, false) if !last => {
                 debug!("delta page not the last, refuse it");
-                self.state = State::Done;
-                return PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage));
+                return Err(PimdirListingError::Unresumable);
             }
             (None, false) => PageKind::Delta,
             (None, true) if !last && cursor.is_none() => {
                 debug!("round page neither last nor cursored, refuse it");
-                self.state = State::Done;
-                return PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage));
+                return Err(PimdirListingError::Unresumable);
             }
             (None, true) => {
                 // NOTE: a connector answering a round to a delta request
                 // listed the whole scope, a round of its own.
                 if let Plan::Delta(_) = self.plan {
                     debug!("the connector answered a round, open one over the scope");
-                    let scope = self.opts.scope.clone();
-                    self.plan = Plan::Round(RoundPlan {
-                        span: scope.clone(),
-                        scope,
-                        band: false,
-                        cursor: None,
-                        checkpoint: None,
-                        open: true,
-                        started_at: None,
-                    });
+                    self.open_scope();
                 }
                 // NOTE: a page before the last carries its cursor, one
                 // that does not was refused above; a last page carrying
@@ -879,10 +958,17 @@ impl PimdirSync {
         self.folded.clear();
         self.superseded.clear();
 
-        self.state = State::LoadingPage;
-        PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-            collection: self.collection.clone(),
-            selection,
+        Ok(selection)
+    }
+
+    /// Whether the page is merged without the whole collection, so its
+    /// hints are checked against it first (SYNC §6).
+    fn partial(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            matches!(
+                page.kind,
+                PageKind::Partial | PageKind::Delta | PageKind::DeltaHead | PageKind::BandHead
+            )
         })
     }
 
@@ -1503,110 +1589,76 @@ impl PimdirSync {
         hash
     }
 
-    /// Yields the next push chunk, or the write recording the last one.
+    /// Writes the batch accumulated so far, reporting what it recorded.
+    async fn write<V: PimdirStoreIo>(&mut self, io: Io<V>) {
+        let batch = self.batch();
+        let written = batch_write(io, batch).await;
+        self.commit(written);
+    }
+
+    /// Pushes what the page derived, chunk by chunk, each chunk's outcomes
+    /// written before the next goes, and lands the page.
     ///
-    /// A last write with nothing to apply is not asked for: a delta that
-    /// found nothing, its checkpoint unmoved, takes no transaction.
-    fn step(
-        &mut self,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
-        if self.pushes.is_empty() {
-            debug!("write {} storage ops", self.writes.len());
-            self.state = State::Writing;
-            let batch = self.batch();
-            if batch.is_empty() {
-                return self.landed(PimdirWritten::default());
+    /// Without a push left the landing is one write, not asked for when it
+    /// applies nothing. A chunk whose every body was withheld pushes and
+    /// writes nothing of its own.
+    async fn push<V: PimdirStoreIo + PimdirRemoteIo>(&mut self, io: Io<V>) {
+        while !self.pushes.is_empty() {
+            let Some(changes) = self.chunk(io).await else {
+                continue;
+            };
+            let results = change_push(io, &self.collection, changes).await;
+            self.record(&results);
+
+            debug!("pushed, write {} storage ops", self.writes.len());
+            trace!("push results: {results:?}");
+            self.write(io).await;
+            if self.pushes.is_empty() {
+                return;
             }
-            return PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(batch));
         }
 
-        let size = self.pushes.len().min(Self::PUSH_CHUNK);
-        let changes: Vec<PimdirChange> = self.pushes.drain(..size).collect();
+        debug!("write {} storage ops", self.writes.len());
+        let batch = self.batch();
+        let written = match batch.is_empty() {
+            true => PimdirWritten::default(),
+            false => batch_write(io, batch).await,
+        };
+        self.commit(written);
+    }
 
-        // NOTE: a body is read whole and checked against its name before
-        // it is pushed, so a corrupt or missing one never reaches a server
-        // (STORAGE §7, SYNC §5).
+    /// Takes the next chunk to push, `None` when every change of it is
+    /// withheld.
+    ///
+    /// A body is read whole and checked against its name before it is
+    /// pushed, so a corrupt or missing one never reaches a server (STORAGE
+    /// §7, SYNC §5): its change is withheld and counted.
+    async fn chunk<V: PimdirStoreIo>(&mut self, io: Io<V>) -> Option<Vec<PimdirChange>> {
+        let size = self.pushes.len().min(PIMDIR_SYNC_PUSH_CHUNK);
+        let mut changes: Vec<PimdirChange> = self.pushes.drain(..size).collect();
+
         let bodies: Vec<PimdirHash> = changes.iter().filter_map(uploaded).cloned().collect();
         if !bodies.is_empty() {
             debug!("verify {} bodies before pushing them", bodies.len());
-            self.chunk = changes;
-            self.state = State::Verifying;
-            return PimdirCoroutineState::Yielded(PimdirYield::WantsVerify(bodies));
+            let sound = body_verify(io, bodies).await;
+            changes.retain(|change| match uploaded(change) {
+                Some(body) if !sound.contains(body) => {
+                    debug!(
+                        "withhold the push of {}: its body {} fails its name",
+                        change.handle().as_str(),
+                        body.as_str(),
+                    );
+                    self.pending.remove(change.handle());
+                    self.report.unreadable += 1;
+                    false
+                }
+                _ => true,
+            });
+        }
+        if changes.is_empty() {
+            return None;
         }
 
-        self.push_chunk(changes)
-    }
-
-    /// Goes on once a write has landed, `written` what it recorded: the
-    /// next push chunk; after a head, the round from the cursor it kept;
-    /// after a page before the last, the next page from its cursor; else
-    /// the report.
-    fn landed(
-        &mut self,
-        written: PimdirWritten,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
-        self.commit(written);
-        if !self.pushes.is_empty() {
-            return self.step();
-        }
-
-        let landing = self.landing.take();
-        if landing.as_ref().is_some_and(|landing| landing.resume) {
-            self.metas.clear();
-            return self.enumerate();
-        }
-
-        let next = landing.and_then(|landing| landing.next);
-        if let (Some(cursor), Plan::Round(round)) = (next, &mut self.plan) {
-            round.cursor = Some(cursor);
-            self.metas.clear();
-            return self.enumerate();
-        }
-
-        debug!(
-            "sync done: {} pulled, {} pushed, {} refreshed, {} conflicts, {} rejected",
-            self.report.pulled,
-            self.report.pushed,
-            self.report.refreshed,
-            self.report.conflicts,
-            self.report.rejected,
-        );
-        self.state = State::Done;
-        PimdirCoroutineState::Complete(Ok(self.report.clone()))
-    }
-
-    /// Withholds the changes of the verified chunk whose body failed, then
-    /// pushes the rest.
-    fn verified(
-        &mut self,
-        verified: BTreeSet<PimdirHash>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
-        let mut changes = mem::take(&mut self.chunk);
-        changes.retain(|change| match uploaded(change) {
-            Some(body) if !verified.contains(body) => {
-                debug!(
-                    "withhold the push of {}: its body {} fails its name",
-                    change.handle().as_str(),
-                    body.as_str(),
-                );
-                self.pending.remove(change.handle());
-                self.report.unreadable += 1;
-                false
-            }
-            _ => true,
-        });
-
-        match changes.is_empty() {
-            true => self.step(),
-            false => self.push_chunk(changes),
-        }
-    }
-
-    /// Yields one push chunk.
-    fn push_chunk(
-        &mut self,
-        changes: Vec<PimdirChange>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
         self.in_flight = changes
             .iter()
             .filter_map(|change| self.pending.remove_entry(change.handle()))
@@ -1615,18 +1667,92 @@ impl PimdirSync {
             .iter()
             .map(|change| (change.handle().clone(), change.key.clone()))
             .collect();
-
         debug!(
             "push {} local changes to remote, {} left after them",
             changes.len(),
             self.pushes.len(),
         );
         trace!("changes: {changes:?}");
-        self.state = State::Pushing;
-        PimdirCoroutineState::Yielded(PimdirYield::WantsPush {
-            collection: self.collection.clone(),
-            changes,
-        })
+        Some(changes)
+    }
+
+    /// Records the outcomes of the chunk in flight.
+    ///
+    /// Matched by handle and settled once: a result naming a handle nobody
+    /// pushed, or naming one twice, moves nothing and counts for nothing.
+    /// Unreported handles stay pending and are counted, but only this
+    /// chunk's: later chunks have not been pushed yet.
+    fn record(&mut self, results: &[PimdirPushResult]) {
+        for result in results {
+            let Some(pending) = self.in_flight.remove(&result.handle) else {
+                continue;
+            };
+            let key = self.in_flight_keys.remove(&result.handle);
+            match &result.outcome {
+                PimdirPushOutcome::Accepted => self.accept(pending, result),
+                PimdirPushOutcome::Rejected => {
+                    self.report.rejected += 1;
+                    if matches!(pending, Pending::Create(_)) {
+                        self.report.rejected_creates.push(result.handle.clone());
+                    }
+                }
+                PimdirPushOutcome::Refused { reason } => {
+                    debug!("the change {} is refused for good", result.handle.as_str());
+                    if let Some(key) = key {
+                        if let Pending::Create(create) = &pending {
+                            self.writes
+                                .push(PimdirWriteOp::UpsertPlacement(create.clone()));
+                        }
+                        self.writes.push(PimdirWriteOp::RefusePlacement {
+                            collection: self.collection.clone(),
+                            handle: result.handle.clone(),
+                            key,
+                            reason: reason.clone(),
+                        });
+                    }
+                    self.report.refused += 1;
+                    self.emit(PimdirSyncEvent::Refused {
+                        handle: result.handle.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+        }
+
+        self.report.unanswered += self.in_flight.len();
+        self.in_flight.clear();
+        self.in_flight_keys.clear();
+    }
+
+    /// Settles an accepted push, clearing the refusal that stood on it.
+    ///
+    /// Cleared before the settle moves the binding, which a superseded
+    /// handle then leaves (SYNC §5).
+    fn accept(&mut self, pending: Pending, result: &PimdirPushResult) {
+        if self.refused.remove(&result.handle).is_some() {
+            self.writes.push(PimdirWriteOp::ClearRefusal {
+                collection: self.collection.clone(),
+                handle: result.handle.clone(),
+            });
+        }
+        self.settle(pending, result);
+        self.report.pushed += 1;
+    }
+
+    /// Moves to the page after the one that landed, `false` past the last:
+    /// after a head, the round from the cursor it kept; after a page before
+    /// the last, the next page from its cursor.
+    fn next_page(&mut self) -> bool {
+        let landing = self.landing.take();
+        let resume = landing.as_ref().is_some_and(|landing| landing.resume);
+        let next = landing.and_then(|landing| landing.next);
+        match (next, &mut self.plan) {
+            _ if resume => {}
+            (Some(cursor), Plan::Round(round)) => round.cursor = Some(cursor),
+            _ => return false,
+        }
+        self.metas.clear();
+        true
     }
 
     /// Takes the accumulated writes, plus what the page lands after its
@@ -1653,10 +1779,9 @@ impl PimdirSync {
         batch
     }
 
-    /// Merges candidates until the write batch is full or the join runs out.
-    fn merge_step(
-        &mut self,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
+    /// Merges candidates until the write batch is full, answering `true`,
+    /// or the join runs out, answering `false`.
+    fn merge_page(&mut self) -> bool {
         while let Some(candidate) = self.next_candidate() {
             let handle = candidate.handle.clone();
             let mark = self.writes.len();
@@ -1740,10 +1865,8 @@ impl PimdirSync {
             // NOTE: cut between candidates, never inside one: the writes
             // one candidate derives are consistent only together. A body
             // kept before a push goes over it lands before any push.
-            if self.writes.len() >= Self::WRITE_CHUNK || mem::take(&mut self.flush) {
-                self.state = State::Merging;
-                let batch = self.batch();
-                return PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(batch));
+            if self.writes.len() >= PIMDIR_SYNC_WRITE_CHUNK || mem::take(&mut self.flush) {
+                return true;
             }
         }
 
@@ -1765,7 +1888,7 @@ impl PimdirSync {
             self.pushes.len(),
         );
 
-        self.step()
+        false
     }
 
     /// The next handle to merge, or `None` once the join is exhausted.
@@ -2683,182 +2806,6 @@ impl PimdirSync {
     }
 }
 
-impl PimdirCoroutine for PimdirSync {
-    type Yield = PimdirYield;
-    type Return = Result<PimdirSyncReport, PimdirArgError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<PimdirArg>,
-    ) -> PimdirCoroutineState<Self::Yield, Self::Return> {
-        match (&self.state, arg) {
-            (State::Start, None) => {
-                debug!("load the sync state from storage");
-                self.state = State::Reading;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                    collection: self.collection.clone(),
-                    selection: PimdirLoadSelection::Handles(Vec::new()),
-                })
-            }
-
-            (State::Reading, Some(PimdirArg::Load(loaded))) => {
-                self.checkpoint = loaded.checkpoint;
-                self.coverage = loaded.coverage;
-                self.round_open = loaded.round.is_some();
-                self.plan = self.choose(loaded.round.as_ref());
-                // NOTE: a run resuming the open round lists its head first
-                // (SYNC §5); one opening a round has none to list.
-                self.head = match (&self.plan, &loaded.round) {
-                    (Plan::Round(plan), Some(round)) if !plan.open => self.head_of(round),
-                    _ => None,
-                };
-                self.enumerate()
-            }
-
-            // NOTE: a head is refused by its own answer; one refused as a
-            // cursor is read as such all the same.
-            (
-                State::Enumerating,
-                Some(PimdirArg::Enumerate(
-                    PimdirEnumerated::HeadRejected | PimdirEnumerated::CursorRejected,
-                )),
-            ) if self.head.is_some() => self.head_rejected(),
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::NoHead)))
-                if self.head.is_some() =>
-            {
-                debug!("the connector lists no head, resume the round");
-                self.head = None;
-                self.enumerate()
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::CursorRejected))) => {
-                self.restart()
-            }
-
-            (State::Enumerating, Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page)))) => {
-                self.take_page(page)
-            }
-
-            (State::LoadingPage, Some(PimdirArg::Load(loaded))) => {
-                self.absorb_load(loaded);
-                let partial = self.page.as_ref().is_some_and(|page| {
-                    matches!(
-                        page.kind,
-                        PageKind::Partial
-                            | PageKind::Delta
-                            | PageKind::DeltaHead
-                            | PageKind::BandHead
-                    )
-                });
-                let hints = self.hints();
-                if partial && !hints.is_empty() {
-                    debug!("check {} listed hints against the collection", hints.len());
-                    self.state = State::LoadingLinks;
-                    return PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                        collection: self.collection.clone(),
-                        selection: PimdirLoadSelection::Links(hints),
-                    });
-                }
-                self.open_merge();
-                self.merge_step()
-            }
-
-            (State::LoadingLinks, Some(PimdirArg::Load(loaded))) => {
-                self.absorb_load(loaded);
-                self.open_merge();
-                self.merge_step()
-            }
-
-            (State::Merging, Some(PimdirArg::Write)) => {
-                self.commit(PimdirWritten::default());
-                self.merge_step()
-            }
-            (State::Merging, Some(PimdirArg::Written(written))) => {
-                self.commit(written);
-                self.merge_step()
-            }
-
-            (State::Verifying, Some(PimdirArg::Verified(verified))) => self.verified(verified),
-
-            (State::Pushing, Some(PimdirArg::Push(results))) => {
-                for result in &results {
-                    // NOTE: matched by handle and settled once: a result
-                    // naming a handle nobody pushed, or naming one twice,
-                    // moves nothing and counts for nothing.
-                    let Some(pending) = self.in_flight.remove(&result.handle) else {
-                        continue;
-                    };
-                    let key = self.in_flight_keys.remove(&result.handle);
-                    match &result.outcome {
-                        PimdirPushOutcome::Accepted => {
-                            // NOTE: cleared before the settle moves the
-                            // binding, which a superseded handle then leaves
-                            // (SYNC §5).
-                            if self.refused.remove(&result.handle).is_some() {
-                                self.writes.push(PimdirWriteOp::ClearRefusal {
-                                    collection: self.collection.clone(),
-                                    handle: result.handle.clone(),
-                                });
-                            }
-                            self.settle(pending, result);
-                            self.report.pushed += 1;
-                        }
-                        PimdirPushOutcome::Rejected => {
-                            self.report.rejected += 1;
-                            if matches!(pending, Pending::Create(_)) {
-                                self.report.rejected_creates.push(result.handle.clone());
-                            }
-                        }
-                        PimdirPushOutcome::Refused { reason } => {
-                            debug!("the change {} is refused for good", result.handle.as_str());
-                            if let Some(key) = key {
-                                if let Pending::Create(create) = &pending {
-                                    self.writes
-                                        .push(PimdirWriteOp::UpsertPlacement(create.clone()));
-                                }
-                                self.writes.push(PimdirWriteOp::RefusePlacement {
-                                    collection: self.collection.clone(),
-                                    handle: result.handle.clone(),
-                                    key,
-                                    reason: reason.clone(),
-                                });
-                            }
-                            self.report.refused += 1;
-                            self.emit(PimdirSyncEvent::Refused {
-                                handle: result.handle.clone(),
-                                reason: reason.clone(),
-                            });
-                        }
-                    }
-                }
-                // NOTE: unreported handles stay pending and are counted, but
-                // only this chunk's: later chunks have not been pushed yet.
-                self.report.unanswered += self.in_flight.len();
-                self.in_flight.clear();
-                self.in_flight_keys.clear();
-
-                debug!("pushed, write {} storage ops", self.writes.len());
-                trace!("push results: {results:?}");
-                self.state = State::Writing;
-                let batch = self.batch();
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(batch))
-            }
-
-            (State::Writing, Some(arg @ (PimdirArg::Write | PimdirArg::Written(_)))) => self
-                .landed(match arg {
-                    PimdirArg::Written(written) => written,
-                    _ => PimdirWritten::default(),
-                }),
-
-            (State::Done, _) | (_, Some(_)) => {
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg))
-            }
-            (_, None) => PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)),
-        }
-    }
-}
-
 /// Whether a placement holds a local edit the remote never saw: a body its
 /// base does not hold, on a dirty or conflicted binding. Such a body beats
 /// a delete of its remote side (SYNC §5).
@@ -3083,24 +3030,8 @@ enum Pending {
     Create(PimdirPlacement),
 }
 
-/// What the coroutine is doing while it waits for the caller.
-enum State {
-    Start,
-    Reading,
-    Enumerating,
-    LoadingPage,
-    LoadingLinks,
-    Merging,
-    Verifying,
-    Pushing,
-    Writing,
-    Done,
-}
-
 #[cfg(test)]
 mod tests {
-    use core::borrow::BorrowMut;
-
     use alloc::{format, vec, vec::Vec};
 
     use crate::{
@@ -3108,8 +3039,22 @@ mod tests {
         object::PimdirHash,
         placement::{PimdirLinkId, PimdirOrigin},
         remote::{PimdirPushOutcome, PimdirPushResult, PimdirRemoteSnapshot},
+        stepped::{Answer, Ask, Step, Stepped},
         sync::*,
     };
+
+    type Sync = Stepped<'static, Result<PimdirSyncReport, PimdirListingError>>;
+
+    fn stepped(collection: &str, options: PimdirSyncOptions) -> Sync {
+        stepped_on(PimdirSyncParams::new(collection, options))
+    }
+
+    fn stepped_on(params: PimdirSyncParams) -> Sync {
+        Stepped::new(|io| async move {
+            let mut report = PimdirSyncReport::default();
+            pimdir_sync(io, params, &mut report).await.map(|()| report)
+        })
+    }
 
     /// A pending create staged in "inbox", its body sourced from "sent".
     fn created(handle: &str) -> PimdirPlacement {
@@ -3204,32 +3149,31 @@ mod tests {
 
     /// Drives a sync from its start to its first push or write, every load
     /// answered with `local` and the enumeration with `page`.
-    fn begin(
-        sync: &mut impl BorrowMut<PimdirSync>,
+    fn begin<T>(
+        sync: &mut Stepped<'_, T>,
         local: Vec<PimdirPlacement>,
         page: Option<Page>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirSyncReport, PimdirArgError>> {
+    ) -> Step<T> {
         crate::testlog::init();
-        let sync = sync.borrow_mut();
         let mut page = page.map(|page| page.0);
         let mut arg = None;
 
         loop {
             match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { .. }) => {
-                    arg = Some(PimdirArg::Load(PimdirLoaded {
+                Step::Ask(Ask::Load { .. }) => {
+                    arg = Some(Answer::Load(PimdirLoaded {
                         placements: local.clone(),
                         ..Default::default()
                     }));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { .. }) => {
+                Step::Ask(Ask::Enumerate { .. }) => {
                     let page = page.take().expect("one page to enumerate");
-                    arg = Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page)));
+                    arg = Some(Answer::Enumerate(PimdirEnumerated::Page(page)));
                 }
                 // NOTE: every body reads whole here; a test of the
                 // verification answers it itself.
-                PimdirCoroutineState::Yielded(PimdirYield::WantsVerify(hashes)) => {
-                    arg = Some(PimdirArg::Verified(hashes.into_iter().collect()));
+                Step::Ask(Ask::Verify(hashes)) => {
+                    arg = Some(Answer::Verified(hashes.into_iter().collect()));
                 }
                 state => return state,
             }
@@ -3237,7 +3181,7 @@ mod tests {
     }
 
     fn run(
-        sync: &mut PimdirSync,
+        sync: &mut Sync,
         local: Vec<PimdirPlacement>,
         items: Vec<PimdirRemoteItem>,
     ) -> (
@@ -3249,7 +3193,7 @@ mod tests {
     }
 
     fn run_snapshot(
-        sync: &mut PimdirSync,
+        sync: &mut Sync,
         local: Vec<PimdirPlacement>,
         snapshot: PimdirRemoteSnapshot,
     ) -> (
@@ -3259,7 +3203,7 @@ mod tests {
     ) {
         let mut pushes = None;
         let writes = match begin(sync, local, Some(Page(snapshot))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsPush { changes, .. }) => {
+            Step::Ask(Ask::Push { changes, .. }) => {
                 // NOTE: a connector relocating whatever it is asked to.
                 let results = changes
                     .iter()
@@ -3275,21 +3219,17 @@ mod tests {
                     })
                     .collect();
                 pushes = Some(changes);
-                match sync.resume(Some(PimdirArg::Push(results))) {
-                    PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(w)) => {
-                        w.into_iter().filter(|op| !is_state(op)).collect()
-                    }
-                    state => panic!("expected WantsWrite, got {state:?}"),
+                match sync.resume(Some(Answer::Push(results))) {
+                    Step::Ask(Ask::Write(w)) => w.into_iter().filter(|op| !is_state(op)).collect(),
+                    state => panic!("expected a write, got {state:?}"),
                 }
             }
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(w)) => {
-                w.into_iter().filter(|op| !is_state(op)).collect()
-            }
+            Step::Ask(Ask::Write(w)) => w.into_iter().filter(|op| !is_state(op)).collect(),
             state => panic!("expected push or write, got {state:?}"),
         };
 
-        let report = match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match sync.resume(Some(Answer::Write)) {
+            Step::Done(Ok(report)) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
 
@@ -3300,30 +3240,38 @@ mod tests {
     /// before: a run whose write fails reports nothing of it (SYNC §5).
     #[test]
     fn an_event_waits_for_the_write_recording_it() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
-        let page = full(vec![remote("1", &["seen"])]);
-        match begin(&mut sync, vec![], Some(Page(page))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_)) => {}
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let page = || Some(Page(full(vec![remote("1", &["seen"])])));
+        let mut report = PimdirSyncReport::default();
+        for written in [false, true] {
+            let params = PimdirSyncParams::new("inbox", PimdirSyncOptions::default());
+            {
+                let mut sync = Stepped::new(|io| pimdir_sync(io, params, &mut report));
+                match begin(&mut sync, vec![], page()) {
+                    Step::Ask(Ask::Write(_)) => {}
+                    state => panic!("expected a write, got {state:?}"),
+                }
+                if written {
+                    match sync.resume(Some(Answer::Write)) {
+                        Step::Done(Ok(())) => {}
+                        state => panic!("expected Complete(Ok), got {state:?}"),
+                    }
+                }
+            }
+            if !written {
+                assert!(
+                    report.events.is_empty(),
+                    "reported before its write: {:?}",
+                    report.events,
+                );
+            }
         }
-
-        assert!(
-            sync.report().events.is_empty(),
-            "reported before its write: {:?}",
-            sync.report().events,
-        );
-
-        let report = match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
         assert_eq!(report.events, [PimdirSyncEvent::Added("1".into())]);
     }
 
     #[test]
     fn a_listed_member_is_named_by_its_page() {
         crate::testlog::init();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none());
@@ -3343,7 +3291,7 @@ mod tests {
         let mut local = synced("1", &[]);
         local.flags = PimdirFlags::Unknown;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none(), "nothing to push from an unknown set");
@@ -3360,7 +3308,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["seen"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut sync, vec![local], vec![remote("1", &[])]);
 
         let pushes = pushes.expect("a push");
@@ -3372,23 +3320,23 @@ mod tests {
     ///
     /// Returns the writes the engine then stages, and the report.
     fn run_push(
-        sync: &mut PimdirSync,
+        sync: &mut Sync,
         local: Vec<PimdirPlacement>,
         items: Vec<PimdirRemoteItem>,
         results: Vec<PimdirPushResult>,
     ) -> (Vec<PimdirWriteOp>, PimdirSyncReport) {
         match begin(sync, local, Some(Page(full(items)))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsPush { .. }) => {}
-            state => panic!("expected WantsPush, got {state:?}"),
+            Step::Ask(Ask::Push { .. }) => {}
+            state => panic!("expected a push, got {state:?}"),
         }
-        let writes = match sync.resume(Some(PimdirArg::Push(results))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => {
+        let writes = match sync.resume(Some(Answer::Push(results))) {
+            Step::Ask(Ask::Write(writes)) => {
                 writes.into_iter().filter(|op| !is_state(op)).collect()
             }
-            state => panic!("expected WantsWrite, got {state:?}"),
+            state => panic!("expected a write, got {state:?}"),
         };
-        let report = match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match sync.resume(Some(Answer::Write)) {
+            Step::Done(Ok(report)) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         (writes, report)
@@ -3400,7 +3348,7 @@ mod tests {
         chunks: Vec<Vec<PimdirChange>>,
         /// Each write batch, in order.
         batches: Vec<Vec<PimdirWriteOp>>,
-        /// The yields as they came, so a test can pin the interleaving.
+        /// The requests as they came, so a test can pin the interleaving.
         order: Vec<&'static str>,
         report: PimdirSyncReport,
     }
@@ -3419,12 +3367,12 @@ mod tests {
         }
     }
 
-    /// Runs a sync to completion against an accepting remote, keeping yields.
+    /// Runs a sync to completion against an accepting remote, keeping requests.
     ///
     /// Unlike [`run`] it assumes nothing about how many pushes and
     /// writes a run takes, which is what the chunked paths are about.
     fn run_batches(
-        sync: &mut PimdirSync,
+        sync: &mut Sync,
         local: Vec<PimdirPlacement>,
         snapshot: PimdirRemoteSnapshot,
     ) -> Run {
@@ -3444,7 +3392,7 @@ mod tests {
                 None => sync.resume(arg.take()),
             };
             match state {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsPush { changes, .. }) => {
+                Step::Ask(Ask::Push { changes, .. }) => {
                     run.order.push("push");
                     let results = changes
                         .iter()
@@ -3457,17 +3405,17 @@ mod tests {
                         })
                         .collect();
                     run.chunks.push(changes);
-                    arg = Some(PimdirArg::Push(results));
+                    arg = Some(Answer::Push(results));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => {
+                Step::Ask(Ask::Write(writes)) => {
                     run.order.push("write");
                     run.batches.push(writes);
-                    arg = Some(PimdirArg::Write);
+                    arg = Some(Answer::Write);
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsVerify(bodies)) => {
-                    arg = Some(PimdirArg::Verified(bodies.into_iter().collect()));
+                Step::Ask(Ask::Verify(bodies)) => {
+                    arg = Some(Answer::Verified(bodies.into_iter().collect()));
                 }
-                PimdirCoroutineState::Complete(Ok(report)) => {
+                Step::Done(Ok(report)) => {
                     run.report = report;
                     return run;
                 }
@@ -3493,7 +3441,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["flagged"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -3516,7 +3464,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["flagged"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -3567,7 +3515,7 @@ mod tests {
     /// A handle nobody reported on is retried, never assumed accepted.
     #[test]
     fn an_unreported_push_stays_pending() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (writes, report) = run_push(
             &mut sync,
             vec![pending("1"), pending("2")],
@@ -3592,7 +3540,7 @@ mod tests {
     /// Results match by handle: order, strangers and duplicates do not matter.
     #[test]
     fn a_result_set_is_matched_by_handle_not_by_shape() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![
             accepted("2"),
             accepted("nobody-pushed-this"),
@@ -3638,7 +3586,7 @@ mod tests {
         two.flags = PimdirFlags::from_iter(["flagged"]);
         two.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![
             PimdirPushResult {
                 relocated: false,
@@ -3680,7 +3628,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["flagged"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut first = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut first = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -3696,7 +3644,7 @@ mod tests {
         );
         assert!(upserted(&writes, "1").is_none(), "rejected push left dirty");
 
-        let mut second = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut second = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut second, vec![local], vec![remote("1", &[])]);
         let pushes = pushes.expect("the dirty change is pushed again");
         assert!(matches!(pushes[0].kind, PimdirChangeKind::SetFlags { .. }));
@@ -3707,7 +3655,7 @@ mod tests {
     #[test]
     fn a_chunk_is_recorded_before_the_next_one_is_pushed() {
         let extra = 3;
-        let count = PimdirSync::PUSH_CHUNK + extra;
+        let count = PIMDIR_SYNC_PUSH_CHUNK + extra;
 
         let mut local = Vec::new();
         let mut items = Vec::new();
@@ -3720,11 +3668,11 @@ mod tests {
             items.push(remote(&handle, &[]));
         }
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let run = run_batches(&mut sync, local, full(items));
 
         assert_eq!(run.order, ["push", "write", "push", "write"]);
-        assert_eq!(run.chunks[0].len(), PimdirSync::PUSH_CHUNK);
+        assert_eq!(run.chunks[0].len(), PIMDIR_SYNC_PUSH_CHUNK);
         assert_eq!(run.chunks[1].len(), extra);
 
         for change in &run.chunks[0] {
@@ -3764,12 +3712,12 @@ mod tests {
             ]
         };
 
-        let mut ordered = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut ordered = stepped("inbox", PimdirSyncOptions::default());
         let ordered = run_batches(&mut ordered, local(), full(items()));
 
         let mut shuffled = items();
         shuffled.reverse();
-        let mut unordered = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut unordered = stepped("inbox", PimdirSyncOptions::default());
         let unordered = run_batches(&mut unordered, local(), full(shuffled));
 
         assert_eq!(unordered.chunks, ordered.chunks, "different pushes");
@@ -3786,7 +3734,7 @@ mod tests {
     #[test]
     fn a_handle_listed_twice_is_merged_once() {
         let snapshot = full(vec![remote("1", &["seen"]), remote("1", &["seen"])]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let run = run_batches(&mut sync, vec![synced("1", &[])], snapshot);
 
         assert_eq!(
@@ -3805,16 +3753,16 @@ mod tests {
     #[test]
     fn a_full_write_batch_is_handed_over_mid_merge() {
         let extra = 76;
-        let count = PimdirSync::WRITE_CHUNK + extra;
+        let count = PIMDIR_SYNC_WRITE_CHUNK + extra;
         let items = (0..count)
             .map(|index| remote(&format!("{index:05}"), &[]))
             .collect();
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let run = run_batches(&mut sync, vec![], full(items));
 
         assert_eq!(run.order, ["write", "write"], "one batch, or three");
-        assert_eq!(run.batches[0].len(), PimdirSync::WRITE_CHUNK);
+        assert_eq!(run.batches[0].len(), PIMDIR_SYNC_WRITE_CHUNK);
         assert_eq!(
             run.batches[1].len(),
             extra + 3,
@@ -3835,12 +3783,12 @@ mod tests {
     #[test]
     fn a_batch_never_cuts_through_one_candidate() {
         // NOTE: the round's open counts in the first batch too.
-        let fillers = PimdirSync::WRITE_CHUNK - 2;
+        let fillers = PIMDIR_SYNC_WRITE_CHUNK - 2;
         let items = (0..fillers)
             .map(|index| remote(&format!("{index:05}"), &[]))
             .collect();
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let run = run_batches(&mut sync, vec![edited("zz")], full(items));
 
         let staged = run
@@ -3851,7 +3799,7 @@ mod tests {
             .expect("the vanished handle's drop");
 
         assert!(
-            run.batches[0].len() > PimdirSync::WRITE_CHUNK,
+            run.batches[0].len() > PIMDIR_SYNC_WRITE_CHUNK,
             "the boundary must fall on the candidate, not before it",
         );
         assert_eq!(
@@ -3864,7 +3812,7 @@ mod tests {
     #[test]
     fn remote_flag_change_pulls() {
         let local = synced("1", &[]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none());
@@ -3883,7 +3831,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["flagged"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         match &pushes.expect("a push")[0].kind {
@@ -3917,7 +3865,7 @@ mod tests {
         local.flags = PimdirFlags::default();
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(
             &mut sync,
             vec![local],
@@ -3951,7 +3899,7 @@ mod tests {
             scope: PimdirScope::unbounded(),
             accept_absences: false,
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, _writes, report) = run(&mut sync, vec![local], vec![remote("1", &[])]);
 
         assert!(pushes.is_none(), "read-only source must not push");
@@ -3961,7 +3909,7 @@ mod tests {
     #[test]
     fn delta_vanished_drops() {
         let local = synced("1", &["seen"]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![], vec![PimdirHandle::from("1")]);
         let (pushes, writes, report) = run_snapshot(&mut sync, vec![local], snapshot);
 
@@ -3976,7 +3924,7 @@ mod tests {
 
     #[test]
     fn delta_pull_add() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![remote("9", &["seen"])], vec![]);
         let (pushes, writes, report) = run_snapshot(&mut sync, vec![], snapshot);
 
@@ -3993,7 +3941,7 @@ mod tests {
     fn delta_leaves_unlisted_untouched() {
         let one = synced("1", &[]);
         let two = synced("2", &[]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![remote("2", &["seen"])], vec![]);
         let (pushes, writes, report) = run_snapshot(&mut sync, vec![one, two], snapshot);
 
@@ -4012,7 +3960,7 @@ mod tests {
     #[test]
     fn a_delta_loads_what_owes_a_push_never_the_collection() {
         crate::testlog::init();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut page = Some(delta(
             vec![remote("2", &["seen"])],
             vec![PimdirHandle::from("3")],
@@ -4022,13 +3970,13 @@ mod tests {
 
         loop {
             match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { selection, .. }) => {
+                Step::Ask(Ask::Load { selection, .. }) => {
                     selections.push(selection);
-                    arg = Some(PimdirArg::Load(PimdirLoaded::default()));
+                    arg = Some(Answer::Load(PimdirLoaded::default()));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { .. }) => {
+                Step::Ask(Ask::Enumerate { .. }) => {
                     let page = page.take().expect("one page to enumerate");
-                    arg = Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page)));
+                    arg = Some(Answer::Enumerate(PimdirEnumerated::Page(page)));
                 }
                 _ => break,
             }
@@ -4059,34 +4007,34 @@ mod tests {
         page: PimdirRemoteSnapshot,
     ) -> (
         Vec<Vec<PimdirWriteOp>>,
-        Result<PimdirSyncReport, PimdirArgError>,
+        Result<PimdirSyncReport, PimdirListingError>,
     ) {
         crate::testlog::init();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut page = Some(page);
         let mut writes = Vec::new();
         let mut arg = None;
 
         loop {
             match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { .. }) => {
-                    arg = Some(PimdirArg::Load(PimdirLoaded {
+                Step::Ask(Ask::Load { .. }) => {
+                    arg = Some(Answer::Load(PimdirLoaded {
                         placements: local.clone(),
                         checkpoint: Some(PimdirCheckpoint(b"c0".to_vec())),
                         coverage: coverage(PimdirScope::unbounded()),
                         ..Default::default()
                     }));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+                Step::Ask(Ask::Enumerate { request, .. }) => {
                     assert!(matches!(request.listing, PimdirListing::Delta(_)));
                     let page = page.take().expect("one page to enumerate");
-                    arg = Some(PimdirArg::Enumerate(PimdirEnumerated::Page(page)));
+                    arg = Some(Answer::Enumerate(PimdirEnumerated::Page(page)));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(batch)) => {
+                Step::Ask(Ask::Write(batch)) => {
                     writes.push(batch);
-                    arg = Some(PimdirArg::Write);
+                    arg = Some(Answer::Write);
                 }
-                PimdirCoroutineState::Complete(result) => return (writes, result),
+                Step::Done(result) => return (writes, result),
                 state => panic!("unexpected {state:?}"),
             }
         }
@@ -4149,7 +4097,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["seen"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![], vec![]);
         let (pushes, _writes, report) = run_snapshot(&mut sync, vec![local], snapshot);
 
@@ -4161,7 +4109,7 @@ mod tests {
     #[test]
     fn unchanged_flags_is_noop() {
         let local = synced("1", &["seen"]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none());
@@ -4178,7 +4126,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["flagged"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["flagged"])]);
 
         assert!(pushes.is_none(), "no push when both reached the same flags");
@@ -4202,7 +4150,7 @@ mod tests {
         let mut local = synced("1", &["flagged"]);
         local.base = None;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         match &pushes.expect("a push")[..] {
@@ -4228,7 +4176,7 @@ mod tests {
         placement.status = PimdirStatus::Conflict;
         placement.conflict_revision = Some("r2".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut item = remote_rev("1", "r2");
         item.flags = PimdirFlags::from_iter(["seen"]);
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![item]);
@@ -4260,7 +4208,7 @@ mod tests {
             scope: PimdirScope::unbounded(),
             accept_absences: false,
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none());
@@ -4278,7 +4226,7 @@ mod tests {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -4307,7 +4255,7 @@ mod tests {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -4336,7 +4284,7 @@ mod tests {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(
             &mut sync,
             vec![local, synced("9", &[])],
@@ -4356,7 +4304,7 @@ mod tests {
     #[test]
     fn remote_delete_in_full_drops() {
         let local = synced("1", &["seen"]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(
             &mut sync,
             vec![local, synced("9", &[])],
@@ -4384,7 +4332,7 @@ mod tests {
         placement.status = PimdirStatus::Conflict;
         placement.conflict_revision = Some("r9".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![]);
 
         assert!(pushes.is_none(), "the next run adds it");
@@ -4420,7 +4368,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, writes, report) = run(
             &mut sync,
             vec![
@@ -4469,30 +4417,29 @@ mod tests {
             synced("3", &[]),
             dated("4", "2026-10-02T10:00:00Z"),
         ];
-        let mut sync =
-            PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z")).scope_bound(scope_bound);
+        let mut sync = stepped_on(PimdirSyncParams {
+            scope_bound,
+            ..PimdirSyncParams::new("inbox", scoped("2026-07-01T00:00:00Z"))
+        });
         let _ = sync.resume(None);
-        let state = sync.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let state = sync.resume(Some(Answer::Load(PimdirLoaded {
             checkpoint: Some(PimdirCheckpoint(b"c1".to_vec())),
             coverage: coverage(PimdirScope::since("2026-09-01T00:00:00Z")),
             ..Default::default()
         })));
-        assert!(matches!(
-            state,
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { .. })
-        ));
-        let _ = sync.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(full(
-            vec![remote("4", &[])],
-        )))));
-        let writes = match sync.resume(Some(PimdirArg::Load(PimdirLoaded {
+        assert!(matches!(state, Step::Ask(Ask::Enumerate { .. })));
+        let _ = sync.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(full(vec![
+            remote("4", &[]),
+        ])))));
+        let writes = match sync.resume(Some(Answer::Load(PimdirLoaded {
             placements: local,
             ..Default::default()
         }))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => writes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+            Step::Ask(Ask::Write(writes)) => writes,
+            state => panic!("expected a write, got {state:?}"),
         };
-        let report = match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match sync.resume(Some(Answer::Write)) {
+            Step::Done(Ok(report)) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         (report.events, writes)
@@ -4558,8 +4505,10 @@ mod tests {
         };
 
         for (band_round, resumed) in [(true, true), (false, false)] {
-            let mut sync =
-                PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z")).scope_bound(false);
+            let mut sync = stepped_on(PimdirSyncParams {
+                scope_bound: false,
+                ..PimdirSyncParams::new("inbox", scoped("2026-07-01T00:00:00Z"))
+            });
             let request = listing(
                 &mut sync,
                 PimdirLoaded {
@@ -4585,7 +4534,7 @@ mod tests {
     fn created_placement_pushes_add() {
         let mut local = created("tmp-1");
         local.flags = PimdirFlags::from_iter(["seen"]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut sync, vec![local], vec![]);
 
         match &pushes.expect("a push")[0].kind {
@@ -4603,7 +4552,7 @@ mod tests {
     fn accepted_create_rekeys_to_assigned() {
         let mut local = created("tmp-1");
         local.object = Some(PimdirHash::from("h-1"));
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("tmp-1"),
@@ -4631,7 +4580,7 @@ mod tests {
     #[test]
     fn rejected_create_keeps_placeholder() {
         let local = created("tmp-1");
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("tmp-1"),
@@ -4661,7 +4610,7 @@ mod tests {
             handle: PimdirHandle::from("1"),
         });
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         match &pushes.expect("a push")[0].kind {
@@ -4676,7 +4625,7 @@ mod tests {
     #[test]
     fn an_add_accepted_without_a_handle_is_delivered() {
         let local = pending_create();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("\u{1}m1"),
@@ -4708,7 +4657,7 @@ mod tests {
             collection: "trash".into(),
             handle: PimdirHandle::from("\u{1}1"),
         });
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -4742,7 +4691,7 @@ mod tests {
             handle: PimdirHandle::from("\u{1}1"),
         });
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_pushes, writes, _report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(
@@ -4761,7 +4710,7 @@ mod tests {
             collection: "trash".into(),
             handle: PimdirHandle::from("\u{1}dup:1#u2"),
         });
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_pushes, writes, _report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
         assert!(
             !writes
@@ -4791,7 +4740,7 @@ mod tests {
     /// its member, never dropped nor pushed (SYNC §5).
     #[test]
     fn a_delivered_tombstone_waits_for_its_arrival() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, _report) = run_snapshot(
             &mut sync,
             vec![delivered_tombstone()],
@@ -4810,7 +4759,7 @@ mod tests {
         delivered.flags = PimdirFlags::from_iter(["seen"]);
         delivered.status = PimdirStatus::Dirty;
         delivered.base = delivered_tombstone().base;
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, _report) =
             run_snapshot(&mut sync, vec![delivered], delta(vec![], vec![]));
         assert!(pushes.is_none(), "no add nor flags pushed");
@@ -4836,7 +4785,7 @@ mod tests {
         tombstone.handle = PimdirHandle::from("\u{1}m2");
         tombstone.link_id = Some(PimdirLinkId::from("m2"));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![delivered, tombstone], vec![]);
 
         assert!(pushes.is_none(), "nothing to push: no body, no origin");
@@ -4869,7 +4818,7 @@ mod tests {
         let mut arrival = remote("7", &[]);
         arrival.meta.link_id = PimdirLinkId::from("m1");
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run_snapshot(
             &mut sync,
             vec![delivered_tombstone()],
@@ -4899,11 +4848,11 @@ mod tests {
     }
 
     /// The listing a sync asks for over a source's sync state (SYNC §5).
-    fn listing(sync: &mut PimdirSync, loaded: PimdirLoaded) -> PimdirEnumerate {
+    fn listing(sync: &mut Sync, loaded: PimdirLoaded) -> PimdirEnumerate {
         let _ = sync.resume(None);
-        match sync.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => request,
-            state => panic!("expected WantsEnumerate, got {state:?}"),
+        match sync.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Enumerate { request, .. }) => request,
+            state => panic!("expected an enumeration, got {state:?}"),
         }
     }
 
@@ -4929,7 +4878,7 @@ mod tests {
             ..Default::default()
         };
         let request = listing(
-            &mut PimdirSync::new("inbox", opts),
+            &mut stepped("inbox", opts),
             PimdirLoaded {
                 checkpoint: Some(PimdirCheckpoint(b"cp".to_vec())),
                 coverage: coverage(PimdirScope::unbounded()),
@@ -4971,7 +4920,10 @@ mod tests {
     #[test]
     fn a_resumed_round_lists_its_delta_head_first() {
         let request = listing(
-            &mut PimdirSync::new("inbox", PimdirSyncOptions::default()).heads(PimdirHeads::BOTH),
+            &mut stepped_on(PimdirSyncParams {
+                heads: PimdirHeads::BOTH,
+                ..PimdirSyncParams::new("inbox", PimdirSyncOptions::default())
+            }),
             open_round(Some(b"round"), false),
         );
         assert_eq!(
@@ -4984,7 +4936,10 @@ mod tests {
     #[test]
     fn a_round_holding_no_position_lists_a_band_head() {
         let request = listing(
-            &mut PimdirSync::new("inbox", PimdirSyncOptions::default()).heads(PimdirHeads::BOTH),
+            &mut stepped_on(PimdirSyncParams {
+                heads: PimdirHeads::BOTH,
+                ..PimdirSyncParams::new("inbox", PimdirSyncOptions::default())
+            }),
             open_round(None, false),
         );
         assert_eq!(
@@ -4998,9 +4953,11 @@ mod tests {
 
     #[test]
     fn a_band_round_lists_its_head_from_the_source_checkpoint_over_the_run_scope() {
-        let mut sync = PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z"))
-            .scope_bound(false)
-            .heads(PimdirHeads::DELTA);
+        let mut sync = stepped_on(PimdirSyncParams {
+            scope_bound: false,
+            heads: PimdirHeads::DELTA,
+            ..PimdirSyncParams::new("inbox", scoped("2026-07-01T00:00:00Z"))
+        });
         let request = listing(&mut sync, open_round(None, true));
         assert_eq!(
             request.listing,
@@ -5016,7 +4973,7 @@ mod tests {
     #[test]
     fn a_connector_listing_no_head_resumes_the_round() {
         let request = listing(
-            &mut PimdirSync::new("inbox", PimdirSyncOptions::default()),
+            &mut stepped("inbox", PimdirSyncOptions::default()),
             open_round(Some(b"round"), false),
         );
         assert_eq!(
@@ -5031,7 +4988,10 @@ mod tests {
     #[test]
     fn a_delta_only_connector_lists_no_head_without_a_position() {
         let request = listing(
-            &mut PimdirSync::new("inbox", PimdirSyncOptions::default()).heads(PimdirHeads::DELTA),
+            &mut stepped_on(PimdirSyncParams {
+                heads: PimdirHeads::DELTA,
+                ..PimdirSyncParams::new("inbox", PimdirSyncOptions::default())
+            }),
             open_round(None, false),
         );
         assert!(request.head().is_none(), "{request:?}");
@@ -5044,7 +5004,10 @@ mod tests {
             ..Default::default()
         };
         let request = listing(
-            &mut PimdirSync::new("inbox", opts).heads(PimdirHeads::BOTH),
+            &mut stepped_on(PimdirSyncParams {
+                heads: PimdirHeads::BOTH,
+                ..PimdirSyncParams::new("inbox", opts)
+            }),
             open_round(Some(b"round"), false),
         );
         assert_eq!(
@@ -5058,12 +5021,14 @@ mod tests {
 
     #[test]
     fn no_head_answered_resumes_the_round_from_its_cursor() {
-        let mut sync =
-            PimdirSync::new("inbox", PimdirSyncOptions::default()).heads(PimdirHeads::DELTA);
+        let mut sync = stepped_on(PimdirSyncParams {
+            heads: PimdirHeads::DELTA,
+            ..PimdirSyncParams::new("inbox", PimdirSyncOptions::default())
+        });
         let head = listing(&mut sync, open_round(Some(b"round"), false));
         assert!(head.head().is_some());
-        match sync.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::NoHead))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+        match sync.resume(Some(Answer::Enumerate(PimdirEnumerated::NoHead))) {
+            Step::Ask(Ask::Enumerate { request, .. }) => {
                 assert_eq!(
                     request.listing,
                     PimdirListing::Round {
@@ -5078,12 +5043,14 @@ mod tests {
 
     #[test]
     fn a_rejected_head_restarts_the_round_over_the_run_scope() {
-        let mut sync = PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z"))
-            .scope_bound(false)
-            .heads(PimdirHeads::DELTA);
+        let mut sync = stepped_on(PimdirSyncParams {
+            scope_bound: false,
+            heads: PimdirHeads::DELTA,
+            ..PimdirSyncParams::new("inbox", scoped("2026-07-01T00:00:00Z"))
+        });
         let _ = listing(&mut sync, open_round(None, true));
-        match sync.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::HeadRejected))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+        match sync.resume(Some(Answer::Enumerate(PimdirEnumerated::HeadRejected))) {
+            Step::Ask(Ask::Enumerate { request, .. }) => {
                 assert_eq!(
                     request.listing,
                     PimdirListing::Round {
@@ -5101,7 +5068,7 @@ mod tests {
     #[test]
     fn a_scope_inside_the_coverage_lists_the_delta() {
         let request = listing(
-            &mut PimdirSync::new("inbox", scoped("2026-10-01T00:00:00Z")),
+            &mut stepped("inbox", scoped("2026-10-01T00:00:00Z")),
             PimdirLoaded {
                 checkpoint: Some(PimdirCheckpoint(b"cp".to_vec())),
                 coverage: coverage(PimdirScope::since("2026-09-01T00:00:00Z")),
@@ -5118,7 +5085,7 @@ mod tests {
     #[test]
     fn no_coverage_or_a_wider_scope_opens_a_round() {
         let request = listing(
-            &mut PimdirSync::new("inbox", PimdirSyncOptions::default()),
+            &mut stepped("inbox", PimdirSyncOptions::default()),
             PimdirLoaded {
                 checkpoint: Some(PimdirCheckpoint(b"cp".to_vec())),
                 ..Default::default()
@@ -5130,7 +5097,7 @@ mod tests {
         ));
 
         let request = listing(
-            &mut PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z")),
+            &mut stepped("inbox", scoped("2026-07-01T00:00:00Z")),
             PimdirLoaded {
                 checkpoint: Some(PimdirCheckpoint(b"cp".to_vec())),
                 coverage: coverage(PimdirScope::since("2026-09-01T00:00:00Z")),
@@ -5149,7 +5116,10 @@ mod tests {
 
     #[test]
     fn a_connector_bound_to_no_scope_lists_the_band() {
-        let mut sync = PimdirSync::new("inbox", scoped("2026-07-01T00:00:00Z")).scope_bound(false);
+        let mut sync = stepped_on(PimdirSyncParams {
+            scope_bound: false,
+            ..PimdirSyncParams::new("inbox", scoped("2026-07-01T00:00:00Z"))
+        });
         let request = listing(
             &mut sync,
             PimdirLoaded {
@@ -5185,7 +5155,7 @@ mod tests {
         };
 
         let request = listing(
-            &mut PimdirSync::new("inbox", scoped("2026-09-01T00:00:00Z")),
+            &mut stepped("inbox", scoped("2026-09-01T00:00:00Z")),
             PimdirLoaded {
                 round: Some(open(PimdirScope::since("2026-09-01T00:00:00Z"))),
                 ..Default::default()
@@ -5200,7 +5170,7 @@ mod tests {
         );
 
         let request = listing(
-            &mut PimdirSync::new("inbox", scoped("2026-09-01T00:00:00Z")),
+            &mut stepped("inbox", scoped("2026-09-01T00:00:00Z")),
             PimdirLoaded {
                 checkpoint: Some(PimdirCheckpoint(b"cp".to_vec())),
                 coverage: coverage(PimdirScope::unbounded()),
@@ -5219,7 +5189,7 @@ mod tests {
     #[test]
     fn a_paged_round_lands_page_by_page_and_closes() {
         crate::testlog::init();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut batches = Vec::new();
         let mut pages = vec![
             PimdirRemoteSnapshot::page(
@@ -5233,20 +5203,18 @@ mod tests {
         let mut arg = None;
         let report = loop {
             match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad { .. }) => {
-                    arg = Some(PimdirArg::Load(PimdirLoaded::default()));
+                Step::Ask(Ask::Load { .. }) => {
+                    arg = Some(Answer::Load(PimdirLoaded::default()));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+                Step::Ask(Ask::Enumerate { request, .. }) => {
                     requests.push(request.listing);
-                    arg = Some(PimdirArg::Enumerate(PimdirEnumerated::Page(
-                        pages.remove(0),
-                    )));
+                    arg = Some(Answer::Enumerate(PimdirEnumerated::Page(pages.remove(0))));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => {
+                Step::Ask(Ask::Write(writes)) => {
                     batches.push(writes);
-                    arg = Some(PimdirArg::Write);
+                    arg = Some(Answer::Write);
                 }
-                PimdirCoroutineState::Complete(Ok(report)) => break report,
+                Step::Done(Ok(report)) => break report,
                 state => panic!("unexpected {state:?}"),
             }
         };
@@ -5299,7 +5267,7 @@ mod tests {
     /// not list, so it is refused and nothing is written (SYNC §4).
     #[test]
     fn a_page_neither_last_nor_cursored_is_refused() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let page = PimdirRemoteSnapshot {
             items: vec![remote("2", &[])],
             vanished: Vec::new(),
@@ -5314,7 +5282,7 @@ mod tests {
         let local = vec![synced("1", &[]), synced("2", &[])];
 
         match begin(&mut sync, local, Some(Page(page))) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage)) => {}
+            Step::Done(Err(PimdirListingError::Unresumable)) => {}
             state => panic!("expected UnresumablePage, got {state:?}"),
         }
     }
@@ -5324,13 +5292,13 @@ mod tests {
     /// not list, and fails the run before its write.
     #[test]
     fn a_delta_page_not_last_is_refused() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut page = delta(vec![remote("2", &[])], Vec::new());
         page.last = false;
         page.cursor = Some(PimdirCursor(b"more".to_vec()));
 
         match begin(&mut sync, vec![synced("1", &[])], Some(Page(page))) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnresumablePage)) => {}
+            Step::Done(Err(PimdirListingError::Unresumable)) => {}
             state => panic!("expected UnresumablePage, got {state:?}"),
         }
     }
@@ -5339,9 +5307,9 @@ mod tests {
     #[test]
     fn a_rejected_cursor_restarts_the_round() {
         crate::testlog::init();
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let _ = sync.resume(None);
-        let state = sync.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let state = sync.resume(Some(Answer::Load(PimdirLoaded {
             round: Some(PimdirRound {
                 scope: PimdirScope::unbounded(),
                 cursor: Some(PimdirCursor(b"p1".to_vec())),
@@ -5351,12 +5319,9 @@ mod tests {
             }),
             ..Default::default()
         })));
-        assert!(matches!(
-            state,
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { .. })
-        ));
-        match sync.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::CursorRejected))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsEnumerate { request, .. }) => {
+        assert!(matches!(state, Step::Ask(Ask::Enumerate { .. })));
+        match sync.resume(Some(Answer::Enumerate(PimdirEnumerated::CursorRejected))) {
+            Step::Ask(Ask::Enumerate { request, .. }) => {
                 assert_eq!(
                     request.listing,
                     PimdirListing::Round {
@@ -5365,19 +5330,19 @@ mod tests {
                     }
                 );
             }
-            state => panic!("expected WantsEnumerate, got {state:?}"),
+            state => panic!("expected an enumeration, got {state:?}"),
         }
-        let _ = sync.resume(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(full(
+        let _ = sync.resume(Some(Answer::Enumerate(PimdirEnumerated::Page(full(
             vec![],
         )))));
-        match sync.resume(Some(PimdirArg::Load(PimdirLoaded::default()))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => {
+        match sync.resume(Some(Answer::Load(PimdirLoaded::default()))) {
+            Step::Ask(Ask::Write(writes)) => {
                 assert!(
                     matches!(writes[0], PimdirWriteOp::OpenRound { .. }),
                     "the restart draws a new round id: {writes:?}"
                 );
             }
-            state => panic!("expected WantsWrite, got {state:?}"),
+            state => panic!("expected a write, got {state:?}"),
         }
     }
 
@@ -5411,7 +5376,7 @@ mod tests {
         item.flags = PimdirFlags::from_iter(["seen"]);
         local.base.as_mut().expect("a base").revision = Some("r1".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, _report) = run(&mut sync, vec![local], vec![item]);
 
         match &pushes.expect("a push")[0].kind {
@@ -5432,14 +5397,14 @@ mod tests {
     /// The Update is gated on the base revision, which then adopts the result.
     #[test]
     fn local_content_edit_pushes_update_and_rebases() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let pushes = match begin(
             &mut sync,
             vec![edited("1")],
             Some(Page(full(vec![remote_rev("1", "r1")]))),
         ) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsPush { changes, .. }) => changes,
-            state => panic!("expected WantsPush, got {state:?}"),
+            Step::Ask(Ask::Push { changes, .. }) => changes,
+            state => panic!("expected a push, got {state:?}"),
         };
         match &pushes[0].kind {
             PimdirChangeKind::Update {
@@ -5461,9 +5426,9 @@ mod tests {
             assigned: None,
             revision: Some("r2".into()),
         }];
-        let writes = match sync.resume(Some(PimdirArg::Push(results))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => writes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let writes = match sync.resume(Some(Answer::Push(results))) {
+            Step::Ask(Ask::Write(writes)) => writes,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let rebased = upserted(&writes, "1").expect("a rebased placement");
@@ -5479,7 +5444,7 @@ mod tests {
         let mut placement = edited("1");
         placement.flags = PimdirFlags::from_iter(["seen"]);
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("1"),
@@ -5514,7 +5479,7 @@ mod tests {
         base.revision = Some("r1".into());
         base.object = Some(PimdirHash::from("h1"));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r2")]);
 
         assert!(pushes.is_none(), "a refresh pushes nothing");
@@ -5534,7 +5499,7 @@ mod tests {
     /// The mark carries the observed revision; the upgrade fetches the body.
     #[test]
     fn divergent_content_edits_conflict() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) =
             run(&mut sync, vec![edited("1")], vec![remote_rev("1", "r2")]);
 
@@ -5566,7 +5531,7 @@ mod tests {
             size: 2,
         });
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![edited("1")], vec![item]);
 
         assert!(pushes.is_none(), "nothing left to push");
@@ -5589,7 +5554,7 @@ mod tests {
         placement.object = Some(PimdirHash::from("h1"));
         placement.level = PimdirLevel::Full;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r9")]);
 
         assert!(pushes.is_none(), "an unresolved conflict pushes nothing");
@@ -5610,7 +5575,7 @@ mod tests {
         let mut placement = synced("1", &["seen"]);
         placement.base = None;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) =
             run(&mut sync, vec![placement], vec![remote("1", &["seen"])]);
 
@@ -5628,7 +5593,7 @@ mod tests {
         placement.status = PimdirStatus::Conflict;
         placement.conflict_revision = Some("r2".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r3")]);
 
         assert!(pushes.is_none());
@@ -5651,7 +5616,7 @@ mod tests {
         placement.conflict_revision = Some("r2".into());
         placement.conflict_object = Some(PimdirHash::from("h-r2"));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_pushes, writes, _report) =
             run(&mut sync, vec![placement], vec![remote_rev("1", "r3")]);
 
@@ -5673,7 +5638,7 @@ mod tests {
             conflict: PimdirConflictPolicy::PreferRemote,
             ..Default::default()
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r2")]);
 
         assert!(pushes.is_none(), "the item's conflict is still open");
@@ -5699,7 +5664,7 @@ mod tests {
         base.revision = Some("r2".into());
         base.object = Some(PimdirHash::from("h-remote"));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) =
             run(&mut sync, vec![placement], vec![remote_rev("1", "r2")]);
 
@@ -5723,7 +5688,7 @@ mod tests {
         base.revision = Some("r2".into());
         base.object = Some(PimdirHash::from("h-remote"));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r2")]);
 
         assert!(pushes.is_none(), "the remote holds the decision already");
@@ -5740,7 +5705,7 @@ mod tests {
         let base = placement.base.as_mut().expect("a base");
         base.revision = None;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_pushes, writes, report) = run(&mut sync, vec![placement], vec![remote("1", &[])]);
 
         assert_eq!(report.conflicts, 0);
@@ -5757,7 +5722,7 @@ mod tests {
     /// A delta lists a flag change once, so the conflict mark must not eat it.
     #[test]
     fn a_content_conflict_still_pulls_the_remote_flag_change() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let mut item = remote_rev("1", "r2");
         item.flags = PimdirFlags::from_iter(["seen"]);
         let (pushes, writes, report) = run(&mut sync, vec![edited("1")], vec![item]);
@@ -5789,7 +5754,7 @@ mod tests {
         placement.status = PimdirStatus::Conflict;
         placement.conflict_revision = Some("r2".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![], vec![]);
         let (pushes, writes, report) = run_snapshot(&mut sync, vec![placement], snapshot);
 
@@ -5813,7 +5778,7 @@ mod tests {
         placement.object = Some(PimdirHash::from("h1"));
         placement.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![placement], vec![remote_rev("1", "r2")]);
 
         assert!(pushes.is_none(), "the delete is not pushed");
@@ -5830,7 +5795,7 @@ mod tests {
         let mut placement = edited("1");
         placement.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) =
             run(&mut sync, vec![placement], vec![remote_rev("1", "r1")]);
 
@@ -5853,7 +5818,7 @@ mod tests {
             handle: PimdirHandle::from("1"),
         });
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) = run(&mut sync, vec![placement], vec![remote("1", &[])]);
 
         match &pushes.expect("a push")[0].kind {
@@ -5867,7 +5832,7 @@ mod tests {
         let mut placement = edited("1");
         placement.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) =
             run(&mut sync, vec![placement], vec![remote_rev("1", "r1")]);
 
@@ -5883,7 +5848,7 @@ mod tests {
     /// create under the provisional handle, which the next run adds (SYNC §5).
     #[test]
     fn remote_delete_with_staged_edit_resurrects_as_create() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(
             &mut sync,
             vec![edited("1"), synced("9", &[])],
@@ -5898,7 +5863,7 @@ mod tests {
         assert!(resurrected.origin.is_none(), "an append, not a copy");
         assert_eq!(resurrected.object, Some(PimdirHash::from("h2")));
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) = run(&mut sync, vec![resurrected.clone()], vec![]);
         match &pushes.expect("the add")[0].kind {
             PimdirChangeKind::Add { object, origin, .. } => {
@@ -5916,7 +5881,7 @@ mod tests {
         placement.status = PimdirStatus::Conflict;
         placement.conflict_revision = Some("r2".into());
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, _report) = run(
             &mut sync,
             vec![placement, synced("9", &[])],
@@ -5945,7 +5910,7 @@ mod tests {
             scope: PimdirScope::unbounded(),
             accept_absences: false,
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, writes, _report) = run(
             &mut sync,
             vec![edited("1"), synced("9", &[])],
@@ -5960,7 +5925,7 @@ mod tests {
 
     #[test]
     fn read_only_keeps_a_content_edit_dirty() {
-        let mut sync = PimdirSync::new(
+        let mut sync = stepped(
             "inbox",
             PimdirSyncOptions {
                 push: false,
@@ -5995,7 +5960,7 @@ mod tests {
             scope: PimdirScope::unbounded(),
             accept_absences: false,
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none(), "read-only source must not push");
@@ -6020,7 +5985,7 @@ mod tests {
             push: false,
             ..Default::default()
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (_pushes, writes, _report) =
             run_snapshot(&mut sync, vec![local], delta(vec![], vec![]));
 
@@ -6031,7 +5996,7 @@ mod tests {
     /// A delta may report a handle removed before the replica ever knew it.
     #[test]
     fn unknown_vanished_handle_is_ignored() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![], vec![PimdirHandle::from("ghost")]);
         let (pushes, writes, report) = run_snapshot(&mut sync, vec![], snapshot);
 
@@ -6046,7 +6011,7 @@ mod tests {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none(), "nothing to push");
@@ -6055,37 +6020,12 @@ mod tests {
         assert_eq!(cleaned.status, PimdirStatus::Clean);
     }
 
-    #[test]
-    fn missing_arg_errors() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
-        let _ = sync.resume(None);
-        match sync.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)) => {}
-            state => panic!("expected MissingArg, got {state:?}"),
-        }
-    }
-
-    /// An empty report reads like a run that did nothing, so resuming errors.
-    #[test]
-    fn a_completed_sync_does_not_resume() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
-        let _ = run(&mut sync, vec![], vec![]);
-        match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-        match sync.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-    }
-
     /// A member a page lists again as the store holds it is no pull.
     #[test]
     fn a_relisted_member_with_the_same_flags_derives_nothing() {
         let held = synced("1", &["seen"]);
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![held], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none());
@@ -6102,7 +6042,7 @@ mod tests {
     fn a_refused_delete_is_reverted_for_a_lone_source() {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Tombstone;
-        let mut sync = PimdirSync::new("inbox", with_rights(true, true, true, false));
+        let mut sync = stepped("inbox", with_rights(true, true, true, false));
         let (_pushes, writes, _report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert_eq!(
@@ -6111,16 +6051,6 @@ mod tests {
                 .status,
             PimdirStatus::Clean,
         );
-    }
-
-    #[test]
-    fn unexpected_arg_errors() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
-        let _ = sync.resume(None);
-        match sync.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
     }
 
     /// A writable sync (`push = true`) with the given per-kind rights.
@@ -6142,7 +6072,7 @@ mod tests {
         local.flags = PimdirFlags::from_iter(["seen"]);
         local.status = PimdirStatus::Dirty;
 
-        let mut sync = PimdirSync::new("inbox", with_rights(false, true, true, true));
+        let mut sync = stepped("inbox", with_rights(false, true, true, true));
         let (pushes, _writes, report) = run(&mut sync, vec![local], vec![remote("1", &[])]);
 
         assert!(pushes.is_none(), "a forbidden flag push must not fire");
@@ -6154,7 +6084,7 @@ mod tests {
         let mut local = synced("1", &["seen"]);
         local.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", with_rights(true, true, true, false));
+        let mut sync = stepped("inbox", with_rights(true, true, true, false));
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
 
         assert!(pushes.is_none(), "a forbidden remove must not push");
@@ -6195,7 +6125,10 @@ mod tests {
         };
 
         for opts in [forbidden, read_only] {
-            let mut sync = PimdirSync::new("inbox", opts).beside_other_sources(true);
+            let mut sync = stepped_on(PimdirSyncParams {
+                beside_others: true,
+                ..PimdirSyncParams::new("inbox", opts)
+            });
             let (pushes, writes, _report) =
                 run(&mut sync, vec![local.clone()], vec![remote("1", &["seen"])]);
 
@@ -6215,7 +6148,7 @@ mod tests {
         let mut tomb = synced("2", &[]);
         tomb.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", with_rights(true, true, true, false));
+        let mut sync = stepped("inbox", with_rights(true, true, true, false));
         let (pushes, _writes, _report) = run(
             &mut sync,
             vec![dirty, tomb],
@@ -6233,7 +6166,7 @@ mod tests {
 
     #[test]
     fn forbidding_add_keeps_created_pending() {
-        let mut sync = PimdirSync::new("inbox", with_rights(true, true, false, true));
+        let mut sync = stepped("inbox", with_rights(true, true, false, true));
         let (pushes, _writes, report) = run(&mut sync, vec![created("tmp")], vec![]);
 
         assert!(pushes.is_none(), "a forbidden add must not push the create");
@@ -6242,7 +6175,7 @@ mod tests {
 
     #[test]
     fn event_added_on_remote_add() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_p, _w, report) = run(&mut sync, vec![], vec![remote("1", &["seen"])]);
         assert_eq!(
             report.events,
@@ -6253,7 +6186,7 @@ mod tests {
     #[test]
     fn event_flags_changed_on_remote_flag_pull() {
         let local = synced("1", &[]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_p, _w, report) = run(&mut sync, vec![local], vec![remote("1", &["seen"])]);
         assert_eq!(
             report.events,
@@ -6264,7 +6197,7 @@ mod tests {
     #[test]
     fn event_vanished_on_delta_vanish() {
         let local = synced("1", &["seen"]);
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let snapshot = delta(vec![], vec![PimdirHandle::from("1")]);
         let (_p, _w, report) = run_snapshot(&mut sync, vec![local], snapshot);
         assert_eq!(
@@ -6279,7 +6212,7 @@ mod tests {
         let mut local = synced("1", &[]);
         local.flags = PimdirFlags::from_iter(["seen"]);
         local.status = PimdirStatus::Dirty;
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (_p, _w, report) = run(&mut sync, vec![local], vec![remote("1", &[])]);
         assert!(report.events.is_empty(), "{:?}", report.events);
         assert_eq!(report.pushed, 1);
@@ -6287,7 +6220,7 @@ mod tests {
 
     #[test]
     fn event_created_on_accepted_create() {
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let results = vec![PimdirPushResult {
             relocated: false,
             handle: PimdirHandle::from("tmp"),
@@ -6312,7 +6245,7 @@ mod tests {
 
     #[test]
     fn prefer_remote_drops_the_local_edit() {
-        let mut sync = PimdirSync::new("inbox", with_conflict(PimdirConflictPolicy::PreferRemote));
+        let mut sync = stepped("inbox", with_conflict(PimdirConflictPolicy::PreferRemote));
         let (pushes, writes, report) =
             run(&mut sync, vec![edited("1")], vec![remote_rev("1", "r2")]);
 
@@ -6330,7 +6263,7 @@ mod tests {
     /// push gated on that revision (SYNC §5, §9).
     #[test]
     fn prefer_local_keeps_the_body_it_overwrites() {
-        let mut sync = PimdirSync::new("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
+        let mut sync = stepped("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
         let mut item = remote_rev("1", "r2");
         item.meta = item.meta.with_body(PimdirFetchedBody::Persisted {
             hash: PimdirHash::from("h3"),
@@ -6387,38 +6320,38 @@ mod tests {
             size: 3,
         });
 
-        let mut sync = PimdirSync::new("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
+        let mut sync = stepped("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
         let kept = match begin(
             &mut sync,
             vec![edited("1")],
             Some(Page(full(vec![item.clone()]))),
         ) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => writes,
+            Step::Ask(Ask::Write(writes)) => writes,
             state => panic!("expected the keep's write, got {state:?}"),
         };
         let adopted = upserted(&kept, "1").cloned().expect("the base moved");
-        let mut arg = Some(PimdirArg::Write);
+        let mut arg = Some(Answer::Write);
         let pushed = loop {
             match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsVerify(bodies)) => {
-                    arg = Some(PimdirArg::Verified(bodies.into_iter().collect()));
+                Step::Ask(Ask::Verify(bodies)) => {
+                    arg = Some(Answer::Verified(bodies.into_iter().collect()));
                 }
-                PimdirCoroutineState::Yielded(PimdirYield::WantsPush { changes, .. }) => {
+                Step::Ask(Ask::Push { changes, .. }) => {
                     break changes;
                 }
                 state => panic!("expected the push, got {state:?}"),
             }
         };
         assert_eq!(pushed.len(), 1);
-        match sync.resume(Some(PimdirArg::Push(vec![rejected("1")]))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(writes)) => assert!(
+        match sync.resume(Some(Answer::Push(vec![rejected("1")]))) {
+            Step::Ask(Ask::Write(writes)) => assert!(
                 upserted(&writes, "1").is_none(),
                 "the row stays as the keep wrote it: {writes:?}"
             ),
             state => panic!("expected the last write, got {state:?}"),
         }
 
-        let mut sync = PimdirSync::new("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
+        let mut sync = stepped("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
         let run = run_batches(&mut sync, vec![adopted], full(vec![item]));
         assert!(
             !run.writes()
@@ -6439,7 +6372,7 @@ mod tests {
     /// member that carries none records it as `Manual` does (SYNC §5).
     #[test]
     fn prefer_local_over_an_unread_body_records_the_conflict() {
-        let mut sync = PimdirSync::new("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
+        let mut sync = stepped("inbox", with_conflict(PimdirConflictPolicy::PreferLocal));
         let (pushes, writes, report) =
             run(&mut sync, vec![edited("1")], vec![remote_rev("1", "r2")]);
 
@@ -6461,7 +6394,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, _writes, report) =
             run(&mut sync, vec![edited("1")], vec![remote_rev("1", "r2")]);
 
@@ -6487,7 +6420,7 @@ mod tests {
         let mut arrival = remote("7", &[]);
         arrival.meta.link_id = PimdirLinkId::from("m1");
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![pending_create()], vec![arrival]);
 
         assert!(pushes.is_none(), "the arrival is the create delivered");
@@ -6501,7 +6434,7 @@ mod tests {
         assert_eq!(landed.link_id, Some(PimdirLinkId::from("m1")));
         assert_eq!(landed.status, PimdirStatus::Clean);
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) = run(&mut sync, vec![pending_create()], vec![]);
         assert!(
             matches!(
@@ -6520,9 +6453,9 @@ mod tests {
             Some(PimdirCursor(b"p1".to_vec())),
             None,
         );
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         match begin(&mut sync, vec![pending_create()], Some(Page(page))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_)) => {}
+            Step::Ask(Ask::Write(_)) => {}
             state => panic!("expected the page's write and no push, got {state:?}"),
         }
     }
@@ -6536,7 +6469,7 @@ mod tests {
         create.object = None;
         create.level = PimdirLevel::Meta;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut sync, vec![create.clone()], vec![]);
         assert!(pushes.is_none(), "nothing delivers it");
         assert_eq!(
@@ -6547,7 +6480,7 @@ mod tests {
             }]
         );
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, report) = run(&mut sync, vec![pending_create()], vec![]);
         assert!(pushes.is_some(), "a create holding its body is pushed");
         assert!(report.waiting.is_empty());
@@ -6569,7 +6502,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut sync = PimdirSync::new("inbox", opts);
+        let mut sync = stepped("inbox", opts);
         let (pushes, _writes, report) = run(&mut sync, vec![create.clone()], vec![]);
         assert!(pushes.is_none(), "the create waits");
         assert_eq!(
@@ -6580,7 +6513,7 @@ mod tests {
             }]
         );
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, _writes, _report) = run(&mut sync, vec![create], vec![]);
         assert!(pushes.is_some(), "a scope holding its date pushes it");
     }
@@ -6592,7 +6525,7 @@ mod tests {
         let mut local = edited("1");
         local.status = PimdirStatus::Tombstone;
 
-        let mut sync = PimdirSync::new("inbox", PimdirSyncOptions::default());
+        let mut sync = stepped("inbox", PimdirSyncOptions::default());
         let (pushes, writes, report) = run(&mut sync, vec![local], vec![remote_rev("1", "r2")]);
 
         assert!(pushes.is_none());
@@ -6612,7 +6545,7 @@ mod tests {
 
         let mut edited_tomb = edited("1");
         edited_tomb.status = PimdirStatus::Tombstone;
-        let mut sync = PimdirSync::new("inbox", read_only.clone());
+        let mut sync = stepped("inbox", read_only.clone());
         let (_pushes, writes, _report) =
             run(&mut sync, vec![edited_tomb], vec![remote_rev("1", "r1")]);
         let reverted = upserted(&writes, "1").expect("the reverted tombstone");
@@ -6622,7 +6555,7 @@ mod tests {
         let mut conflicted_tomb = edited("2");
         conflicted_tomb.status = PimdirStatus::Tombstone;
         conflicted_tomb.conflict_revision = Some("r2".into());
-        let mut sync = PimdirSync::new("inbox", read_only.clone());
+        let mut sync = stepped("inbox", read_only.clone());
         let (_pushes, writes, _report) = run(
             &mut sync,
             vec![conflicted_tomb],
@@ -6646,7 +6579,7 @@ mod tests {
             handle: PimdirHandle::from("1"),
         });
 
-        let mut sync = PimdirSync::new("inbox", with_rights(true, true, true, false));
+        let mut sync = stepped("inbox", with_rights(true, true, true, false));
         let (_pushes, writes, _report) = run(&mut sync, vec![moved], vec![remote("1", &[])]);
 
         let reverted = upserted(&writes, "1").expect("the reverted tombstone");
@@ -6660,7 +6593,7 @@ mod tests {
         let mut local = edited("1");
         local.flags = PimdirFlags::from_iter(["seen"]);
 
-        let mut sync = PimdirSync::new("inbox", with_rights(true, false, true, true));
+        let mut sync = stepped("inbox", with_rights(true, false, true, true));
         let (pushes, writes, _report) = run(&mut sync, vec![local], vec![remote_rev("1", "r1")]);
 
         assert!(

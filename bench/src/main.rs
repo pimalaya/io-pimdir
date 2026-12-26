@@ -443,7 +443,10 @@ fn cmd_sync(args: &[String]) {
     let page = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(1000);
     fs::create_dir_all(&state).unwrap();
     let folders = folders(&root).unwrap();
-    let mut store = PimdirStore::open(&store_dir).unwrap().for_source("maildir");
+    let mut store = PimdirStore::open(&store_dir)
+        .unwrap()
+        .for_source("maildir")
+        .unwrap();
     store.body_flush = body_flush();
     let flush = env::var("PIMBENCH_FLUSH").unwrap_or_else(|_| "default".into());
     let mut remote = Maildir {

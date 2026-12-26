@@ -4,7 +4,7 @@
 //! operation sequences rather than bytes.
 //!
 //! Random interleavings of local mutations, server-side mutations and
-//! syncs must show no panic on protocol misuse, no user intent silently
+//! syncs must show no panic whatever a host answers, no user intent silently
 //! lost, convergence to the server state once quiescent, and idempotence
 //! of a quiescent sync.
 //!
@@ -16,25 +16,34 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     mem,
+    pin::pin,
     rc::Rc,
 };
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::PimdirChange,
-    collection::PimdirCollectionId,
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState},
+    collection::{PimdirCollectionId, PimdirCursor},
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+        PimdirStoreOutput, PimdirStoreYield, PimdirWritten,
+    },
     load::PimdirLoaded,
-    mutate::{PimdirMutate, PimdirMutation},
+    mutate::{PimdirMutateParams, PimdirMutation, pimdir_mutate},
     object::{PimdirHash, PimdirObject},
-    open::PimdirOpen,
+    open::pimdir_open,
     placement::{PimdirFlags, PimdirHandle, PimdirLinkId, PimdirPlacement, PimdirStatus},
-    rekey::PimdirRekey,
+    rekey::pimdir_rekey,
     remote::{
         PimdirEnumerate, PimdirEnumerated, PimdirFetchedItem, PimdirPushResult, PimdirRemote,
         PimdirRemoteSnapshot, PimdirTier,
     },
-    sync::{PimdirSync, PimdirSyncOptions, PimdirSyncReport, PimdirWaitReason},
-    upgrade::PimdirUpgrade,
+    sync::{PimdirSyncOptions, PimdirSyncParams, PimdirSyncReport, PimdirWaitReason, pimdir_sync},
+    upgrade::{PimdirUpgradeParams, pimdir_upgrade},
 };
 use proptest::{prelude::*, test_runner::TestCaseError};
 
@@ -95,45 +104,73 @@ proptest! {
     }
 }
 
-/// Any coroutine arg with an empty payload, to generate protocol misuse.
-fn arb_arg() -> impl Strategy<Value = Option<PimdirArg>> {
-    prop_oneof![
-        Just(None),
-        Just(Some(PimdirArg::Write)),
-        Just(Some(PimdirArg::Push(vec![]))),
-        Just(Some(PimdirArg::Fetch(vec![]))),
-        Just(Some(PimdirArg::LookupObject(Default::default()))),
-        Just(Some(PimdirArg::Load(PimdirLoaded::default()))),
-        Just(Some(PimdirArg::Enumerate(PimdirEnumerated::Page(
-            PimdirRemoteSnapshot::round(vec![], None)
-        )))),
-        Just(Some(PimdirArg::Enumerate(PimdirEnumerated::CursorRejected))),
-    ]
+/// The answer a listing gets for `seed`: a refusal, asked for or not, or a
+/// page of any shape, well-formed or not.
+fn listed(seed: u8) -> PimdirEnumerated {
+    let page = match seed % 8 {
+        0 => return PimdirEnumerated::CursorRejected,
+        1 => return PimdirEnumerated::HeadRejected,
+        2 => return PimdirEnumerated::NoHead,
+        3 => PimdirRemoteSnapshot::round(vec![], None),
+        4 => PimdirRemoteSnapshot {
+            last: false,
+            ..PimdirRemoteSnapshot::round(vec![], None)
+        },
+        5 => PimdirRemoteSnapshot {
+            last: false,
+            cursor: Some(PimdirCursor(vec![seed])),
+            ..PimdirRemoteSnapshot::round(vec![], None)
+        },
+        6 => PimdirRemoteSnapshot {
+            complete: false,
+            ..PimdirRemoteSnapshot::round(vec![], None)
+        },
+        _ => PimdirRemoteSnapshot {
+            complete: false,
+            last: false,
+            ..PimdirRemoteSnapshot::round(vec![], None)
+        },
+    };
+    PimdirEnumerated::Page(page)
 }
 
-/// Feeds the sequence until the coroutine completes, without panicking.
-fn feed<C: PimdirCoroutine>(mut coroutine: C, args: Vec<Option<PimdirArg>>) {
-    for arg in args {
-        if let PimdirCoroutineState::Complete(_) = coroutine.resume(arg) {
+/// Answers the engine with empty payloads and the listings of `seeds`
+/// until it completes or they run out, without panicking.
+fn feed<Fut: Future>(engine: impl FnOnce(Io<PimdirEngine>) -> Fut, seeds: &[u8]) {
+    let engine = pin!(engine(Io::new()));
+    let mut pump = Pump::<PimdirEngine, _, _>::new(engine, ReadBufferNone::default());
+    for seed in seeds {
+        let PumpState::Yielded { request, answer } = pump.resume() else {
             return;
-        }
+        };
+        answer.reply(match request {
+            PimdirEngineYield::Store(request) => PimdirEngineOutput::Store(match request {
+                PimdirStoreYield::Load(_) => PimdirStoreOutput::Load(PimdirLoaded::default()),
+                PimdirStoreYield::Lookup(_) => PimdirStoreOutput::Lookup(Default::default()),
+                PimdirStoreYield::Verify(_) => PimdirStoreOutput::Verify(Default::default()),
+                PimdirStoreYield::Write(_) => PimdirStoreOutput::Write(PimdirWritten::default()),
+            }),
+            PimdirEngineYield::Remote(request) => PimdirEngineOutput::Remote(match request {
+                PimdirRemoteYield::Enumerate(_) => PimdirRemoteOutput::Enumerate(listed(*seed)),
+                PimdirRemoteYield::Fetch(_) => PimdirRemoteOutput::Fetch(vec![]),
+                PimdirRemoteYield::Push(_) => PimdirRemoteOutput::Push(vec![]),
+            }),
+        });
     }
 }
 
 proptest! {
     #[test]
-    fn coroutines_survive_any_arg_sequence(args in proptest::collection::vec(arb_arg(), 1..8)) {
-        feed(PimdirOpen::new("inbox"), args.clone());
-        feed(
-            PimdirMutate::new("inbox", PimdirMutation::Remove { handle: PimdirHandle::from("1"), if_match: None, resolves: None }),
-            args.clone(),
-        );
-        feed(
-            PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full),
-            args.clone(),
-        );
-        feed(PimdirSync::new("inbox", PimdirSyncOptions::default()), args.clone());
-        feed(PimdirRekey::new("inbox"), args);
+    fn coroutines_survive_any_answer_sequence(seeds in proptest::collection::vec(any::<u8>(), 1..16)) {
+        feed(|io| pimdir_open(io, "inbox".into()), &seeds);
+        let remove = PimdirMutation::Remove { handle: PimdirHandle::from("1"), if_match: None, resolves: None };
+        feed(|io| pimdir_mutate(io, PimdirMutateParams::new("inbox", remove)), &seeds);
+        let handles = vec![PimdirHandle::from("1")];
+        feed(|io| pimdir_upgrade(io, PimdirUpgradeParams::new("inbox", handles, PimdirTier::Full)), &seeds);
+        let mut report = PimdirSyncReport::default();
+        let params = PimdirSyncParams::new("inbox", PimdirSyncOptions::default());
+        feed(|io| pimdir_sync(io, params, &mut report), &seeds);
+        feed(|io| pimdir_rekey(io, "inbox".into(), false), &seeds);
     }
 }
 

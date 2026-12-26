@@ -30,6 +30,8 @@ use rusqlite::Connection;
 #[cfg(feature = "indexer")]
 use rusqlite::OptionalExtension;
 
+#[cfg(feature = "indexer")]
+use crate::client::modes;
 use crate::{
     client::{PimdirError, PreparedCached},
     search::plan::PimdirPlanNode,
@@ -788,7 +790,8 @@ fn emit(path: &Path, stamp: Stamp, built: &Built) -> Result<(), PimdirError> {
 
     let new = path.with_file_name(".index.hits.new");
     {
-        let mut file = File::create(&new)?;
+        let mut options = modes::options();
+        let mut file = options.write(true).create(true).truncate(true).open(&new)?;
         words(&mut file, &head)?;
         words(&mut file, &built.records)?;
         halves(&mut file, &built.objects)?;

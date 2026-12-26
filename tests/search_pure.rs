@@ -4,21 +4,23 @@
 
 #![cfg(feature = "indexer")]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    slice,
-};
+use std::{collections::BTreeMap, pin::pin, slice};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
-    coroutine::PimdirCoroutineState,
     object::PimdirHash,
     placement::{PimdirFlags, PimdirLinkId},
     search::{
         extract::{PimdirExtract, PimdirExtractStatus},
         query::{PimdirQuery, PimdirQueryPredicate},
         refresh::{
-            PimdirIndexFeedRow, PimdirIndexMessage, PimdirIndexMeta, PimdirIndexOp,
-            PimdirIndexRefresh, PimdirIndexRefreshArg, PimdirIndexRefreshYield,
+            PimdirIndexFeedParams, PimdirIndexFeedRow, PimdirIndexHeld, PimdirIndexMessage,
+            PimdirIndexMeta, PimdirIndexOp, PimdirIndexOutput, PimdirIndexRefreshParams,
+            PimdirIndexSeam, PimdirIndexYield, pimdir_index_refresh,
         },
     },
     summary::mail::{MIME_DEPTH_MAX, MIME_ENTITIES_MAX},
@@ -137,34 +139,30 @@ fn a_refresh_runs_without_a_database() {
         summary: None,
     };
 
-    let mut run = PimdirIndexRefresh::new(1_790_000_000, 16);
+    let params = PimdirIndexRefreshParams::new(1_790_000_000, 16);
+    let run = pin!(pimdir_index_refresh(Io::<PimdirIndexSeam>::new(), params));
+    let mut pump = Pump::<PimdirIndexSeam, _, _>::new(run, ReadBufferNone::default());
     let mut ops = Vec::new();
-    let mut arg = None;
     let output = loop {
-        let want = match run.resume(arg.take()) {
-            PimdirCoroutineState::Yielded(want) => want,
-            PimdirCoroutineState::Complete(output) => break output.unwrap(),
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
         };
-        arg = Some(match want {
-            PimdirIndexRefreshYield::WantsIndexState => {
-                PimdirIndexRefreshArg::IndexState(PimdirIndexMeta {
-                    head: 1,
-                    ..Default::default()
-                })
+        answer.reply(match request {
+            PimdirIndexYield::Meta(()) => PimdirIndexOutput::Meta(PimdirIndexMeta {
+                head: 1,
+                ..Default::default()
+            }),
+            PimdirIndexYield::Feed(PimdirIndexFeedParams { since: 0, .. }) => {
+                PimdirIndexOutput::Feed(vec![row.clone()])
             }
-            PimdirIndexRefreshYield::WantsFeed { since: 0, .. } => {
-                PimdirIndexRefreshArg::Feed(vec![row.clone()])
-            }
-            PimdirIndexRefreshYield::WantsMissing => PimdirIndexRefreshArg::Feed(Vec::new()),
-            PimdirIndexRefreshYield::WantsHeld { .. } => PimdirIndexRefreshArg::Held {
-                placements: Vec::new(),
-                objects: BTreeSet::new(),
-            },
-            PimdirIndexRefreshYield::WantsBodies { hashes } => {
+            PimdirIndexYield::Missing(()) => PimdirIndexOutput::Missing(Vec::new()),
+            PimdirIndexYield::Held(_) => PimdirIndexOutput::Held(PimdirIndexHeld::default()),
+            PimdirIndexYield::Bodies(hashes) => {
                 assert_eq!(hashes, slice::from_ref(&hash));
-                PimdirIndexRefreshArg::Bodies(BTreeMap::from([(hash.clone(), MESSAGE.to_vec())]))
+                PimdirIndexOutput::Bodies(BTreeMap::from([(hash.clone(), MESSAGE.to_vec())]))
             }
-            PimdirIndexRefreshYield::WantsMessages { link_ids } => PimdirIndexRefreshArg::Messages(
+            PimdirIndexYield::Messages(link_ids) => PimdirIndexOutput::Messages(
                 link_ids
                     .into_iter()
                     .map(|link_id| {
@@ -177,11 +175,15 @@ fn a_refresh_runs_without_a_database() {
                     })
                     .collect(),
             ),
-            PimdirIndexRefreshYield::Writes(written) => {
+            PimdirIndexYield::Write(written) => {
                 ops.extend(written);
-                PimdirIndexRefreshArg::Written
+                PimdirIndexOutput::Write(())
             }
-            want => panic!("unexpected {want:?}"),
+            PimdirIndexYield::Feed(params) => panic!("unexpected {params:?}"),
+            PimdirIndexYield::Reexpand(params) => panic!("unexpected {params:?}"),
+            PimdirIndexYield::Summaries(keys) => panic!("unexpected summaries of {keys:?}"),
+            PimdirIndexYield::Threads(threads) => panic!("unexpected rows of {threads:?}"),
+            PimdirIndexYield::Gone(()) => panic!("unexpected reconciliation"),
         });
     };
 

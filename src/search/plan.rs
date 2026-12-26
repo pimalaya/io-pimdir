@@ -9,7 +9,7 @@
 //! every live item of the scope when no positive term has a set. A page
 //! in a dated order reads a small set whole, joined to the store, sorted
 //! and cut by the cursor; a broad one walks the scope's collections in
-//! the store's order (STORAGE §9.3) with `PimdirWalk`, each row probed,
+//! the store's order (STORAGE §9.3) with `pimdir_walk`, each row probed,
 //! until the page is full, and falls back to the set once the walk has
 //! examined as many rows as reading the set would have cost. The `title`,
 //! `sender` and `relevance` orders read their whole driving set.
@@ -21,11 +21,14 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec, vec::Vec};
 use core::cmp::Ordering;
 
+use io_free::{
+    io::Io,
+    vocab::{Request, Yields},
+};
 use jiff::tz::TimeZone;
 
 use crate::{
     codec,
-    coroutine::PimdirCoroutineState,
     search::query::{PimdirQuery, PimdirQueryKind, PimdirQueryPredicate},
     summary::file,
 };
@@ -1014,7 +1017,7 @@ pub(crate) struct PimdirWalkCollection {
     /// Whether its kind is undated (contacts, files).
     pub undated: bool,
     /// The key of its first row after the cursor in its walk's direction
-    /// ([`PimdirWalk::head_bound`]), or a key no row after it passes;
+    /// ([`walk_head_bound`]), or a key no row after it passes;
     /// `None` when no row follows.
     pub head: Option<String>,
 }
@@ -1060,10 +1063,32 @@ pub(crate) enum PimdirWalkOutput {
     Exceeded,
 }
 
+/// Reads the rows one step of a walk examines.
+pub(crate) enum PimdirWalkRead {}
+
+impl Request for PimdirWalkRead {
+    type Params = PimdirWalkStep;
+    type Output<'a> = Vec<PimdirWalkRow>;
+}
+
+/// What a walk runs on.
+#[derive(Clone, Debug)]
+pub(crate) struct PimdirWalkParams {
+    /// The order, a dated one.
+    pub sort: PimdirSearchSort,
+    /// The hit the page follows, `None` for the first page.
+    pub cursor: Option<PimdirSearchCursor>,
+    /// The most hits answered.
+    pub need: usize,
+    /// The collections merged.
+    pub collections: Vec<PimdirWalkCollection>,
+    /// The rows examined past which the walk gives up.
+    pub budget: Option<u64>,
+}
+
 /// A page in a dated order, merged from the scope's collections in the
-/// store's order (SEARCH §8.2, STORAGE §9.3): an I/O-free coroutine
-/// yielding [`PimdirWalkStep`]s, each answered with the rows the step
-/// examined.
+/// store's order (SEARCH §8.2, STORAGE §9.3), a [`PimdirWalkRead`] per
+/// step.
 ///
 /// Each collection's rows come in the page's order, a hit placed by one
 /// row alone (its representative placement). The walk keeps the best
@@ -1077,8 +1102,42 @@ pub(crate) enum PimdirWalkOutput {
 /// A collection's first step asks for [`STEP_FIRST`] rows and each later
 /// one for twice its last, so a walk spread over many collections reads
 /// few rows past the page in each while a deep one takes few steps.
-#[derive(Clone, Debug)]
-pub(crate) struct PimdirWalk {
+pub(crate) async fn pimdir_walk<V: Yields<PimdirWalkRead>>(
+    io: Io<V>,
+    params: PimdirWalkParams,
+) -> PimdirWalkOutput {
+    let mut run = WalkRun::new(params);
+    while let Some(step) = run.step() {
+        let at = step.collection;
+        let rows = io.r#yield::<PimdirWalkRead, _, _>(step, |rows| rows).await;
+        run.absorb(at, rows);
+        if run.budget.is_some_and(|budget| run.examined > budget) {
+            return PimdirWalkOutput::Exceeded;
+        }
+    }
+
+    PimdirWalkOutput::Page(run.held)
+}
+
+/// The bound of a collection's head: `Some((ascending, key))` when its
+/// rows are walked, by ascending or descending sort key, from the first at
+/// or beyond `key` (`None` from its first row), and `None` when the cursor
+/// is past them all, an undated cursor leaving no dated row.
+pub(crate) fn walk_head_bound(
+    sort: PimdirSearchSort,
+    cursor: Option<&PimdirSearchCursor>,
+    undated: bool,
+) -> Option<(bool, Option<&str>)> {
+    let ascending = undated || sort == PimdirSearchSort::OldestFirst;
+    match cursor {
+        Some(cursor) if cursor.undated && !undated => None,
+        Some(cursor) if cursor.undated == undated => Some((ascending, cursor.sort_key.as_deref())),
+        _ => Some((ascending, None)),
+    }
+}
+
+/// The state of one walk.
+struct WalkRun {
     sort: PimdirSearchSort,
     need: usize,
     collections: Vec<PimdirWalkCollection>,
@@ -1090,20 +1149,18 @@ pub(crate) struct PimdirWalk {
     examined: u64,
     budget: Option<u64>,
     queue: BTreeSet<(String, usize)>,
-    pending: Option<usize>,
-    done: bool,
 }
 
-impl PimdirWalk {
-    /// A walk for the first `need` hits after `cursor` in `sort`, a dated
-    /// order, over `collections`, giving up past `budget` rows examined.
-    pub fn new(
-        sort: PimdirSearchSort,
-        cursor: Option<&PimdirSearchCursor>,
-        need: usize,
-        collections: Vec<PimdirWalkCollection>,
-        budget: Option<u64>,
-    ) -> Self {
+impl WalkRun {
+    fn new(params: PimdirWalkParams) -> Self {
+        let PimdirWalkParams {
+            sort,
+            cursor,
+            need,
+            collections,
+            budget,
+        } = params;
+        let cursor = cursor.as_ref();
         let after = collections
             .iter()
             .map(|collection| Self::start(cursor, collection))
@@ -1111,14 +1168,14 @@ impl PimdirWalk {
         let next = collections
             .iter()
             .map(
-                |collection| match Self::head_bound(sort, cursor, collection.undated) {
+                |collection| match walk_head_bound(sort, cursor, collection.undated) {
                     Some(_) => collection.head.clone(),
                     None => None,
                 },
             )
             .collect();
         let count = collections.len();
-        let mut walk = Self {
+        let mut run = Self {
             sort,
             need,
             rows: vec![need.clamp(1, STEP_FIRST); count],
@@ -1130,50 +1187,14 @@ impl PimdirWalk {
             examined: 0,
             budget,
             queue: BTreeSet::new(),
-            pending: None,
-            done: false,
         };
-        walk.enqueue_phase();
-        walk
+        run.enqueue_phase();
+        run
     }
 
-    /// The bound of a collection's head: `Some((ascending, key))` when
-    /// its rows are walked, by ascending or descending sort key, from the
-    /// first at or beyond `key` (`None` from its first row), and `None`
-    /// when the cursor is past them all, an undated cursor leaving no
-    /// dated row.
-    pub fn head_bound(
-        sort: PimdirSearchSort,
-        cursor: Option<&PimdirSearchCursor>,
-        undated: bool,
-    ) -> Option<(bool, Option<&str>)> {
-        let ascending = undated || sort == PimdirSearchSort::OldestFirst;
-        match cursor {
-            Some(cursor) if cursor.undated && !undated => None,
-            Some(cursor) if cursor.undated == undated => {
-                Some((ascending, cursor.sort_key.as_deref()))
-            }
-            _ => Some((ascending, None)),
-        }
-    }
-
-    /// Resumes the walk with the rows its last step examined, `None` on
-    /// the first call.
-    pub fn resume(
-        &mut self,
-        rows: Option<Vec<PimdirWalkRow>>,
-    ) -> PimdirCoroutineState<PimdirWalkStep, PimdirWalkOutput> {
-        if let (Some(at), Some(rows)) = (self.pending.take(), rows) {
-            self.absorb(at, rows);
-        }
-        if self.done {
-            return PimdirCoroutineState::Complete(PimdirWalkOutput::Page(Vec::new()));
-        }
-        if self.budget.is_some_and(|budget| self.examined > budget) {
-            self.done = true;
-            return PimdirCoroutineState::Complete(PimdirWalkOutput::Exceeded);
-        }
-
+    /// The next step, `None` once no collection's next row can enter the
+    /// page.
+    fn step(&mut self) -> Option<PimdirWalkStep> {
         loop {
             let full = self.held.len() >= self.need;
             let floor = match full {
@@ -1196,8 +1217,7 @@ impl PimdirWalk {
             match best {
                 Some((key, at)) if reaches(key) => {
                     let at = *at;
-                    self.pending = Some(at);
-                    return PimdirCoroutineState::Yielded(PimdirWalkStep {
+                    return Some(PimdirWalkStep {
                         collection: at,
                         ascending,
                         after: self.after[at].clone(),
@@ -1209,11 +1229,7 @@ impl PimdirWalk {
                     self.undated = true;
                     self.enqueue_phase();
                 }
-                _ => {
-                    self.done = true;
-                    let held = core::mem::take(&mut self.held);
-                    return PimdirCoroutineState::Complete(PimdirWalkOutput::Page(held));
-                }
+                _ => return None,
             }
         }
     }
@@ -1363,8 +1379,14 @@ fn narrow<T: PartialEq>(axis: &mut Option<Vec<T>>, values: Vec<T>) {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+
     use alloc::{collections::BTreeSet, string::ToString};
 
+    use io_free::{
+        buffer::ReadBufferNone,
+        pump::{Pump, PumpState},
+    };
     use proptest::prelude::*;
 
     use crate::search::plan::*;
@@ -1651,7 +1673,7 @@ mod tests {
                     undated: *undated,
                     head: None,
                 };
-                let after = PimdirWalk::start(cursor, &collection);
+                let after = WalkRun::start(cursor, &collection);
                 let first = step(
                     &collections[at],
                     &PimdirWalkStep {
@@ -1666,14 +1688,21 @@ mod tests {
                 collection
             })
             .collect();
-        let mut walk = PimdirWalk::new(sort, cursor, need, given, budget);
-        let mut arg = None;
+        let params = PimdirWalkParams {
+            sort,
+            cursor: cursor.cloned(),
+            need,
+            collections: given,
+            budget,
+        };
+        let walk = pin!(pimdir_walk(Io::<PimdirWalkRead>::new(), params));
+        let mut pump = Pump::<PimdirWalkRead, _, _>::new(walk, ReadBufferNone::default());
         loop {
-            match walk.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(want) => {
-                    arg = Some(step(&collections[want.collection], &want));
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    answer.reply(step(&collections[request.collection], &request));
                 }
-                PimdirCoroutineState::Complete(output) => return output,
+                PumpState::Complete(output) => return output,
             }
         }
     }

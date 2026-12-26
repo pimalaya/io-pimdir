@@ -2,28 +2,30 @@
 //!
 //! I/O-free coroutine folding a store's change feed into its index
 //! (SEARCH §4): one batch of the feed per run, read and written through
-//! typed yields, never SQL, so `PimdirIndex` over rusqlite
+//! typed requests, never SQL, so `PimdirIndex` over rusqlite
 //! (`client::search`) and an owner holding its own SQLite in another
 //! language run one fold.
 //!
-//! A run asks the index's state ([`WantsIndexState`]), re-expands the
+//! A run asks the index's state ([`PimdirIndexMetaRead`]), re-expands the
 //! calendar items when the horizon rolled, the time zone database moved or
-//! the floating zone is another ([`WantsReexpand`]), folds again the
-//! placements whose body an earlier pass could not read ([`WantsMissing`])
-//! when it begins a pass, reads one page of the feed ([`WantsFeed`]) with
-//! what the index holds of it ([`WantsHeld`]), the bodies it extracts and
-//! expands ([`WantsBodies`]) and the summaries a bodiless or unreadable
-//! item is indexed from ([`WantsSummaries`]), then relinks the threads the
-//! page touched ([`WantsMessages`]), pruning first the thread of a message
-//! that left ([`WantsThreadRows`]). The run that exhausts the feed also
-//! reconciles what the store no longer holds ([`WantsGone`]). Every write
-//! is a [`PimdirIndexOp`] naming the index's rows, its text already folded
-//! (SEARCH §5), which a consumer maps to its own shape's statements.
+//! the floating zone is another ([`PimdirIndexReexpandRead`]), folds again
+//! the placements whose body an earlier pass could not read
+//! ([`PimdirIndexMissingRead`]) when it begins a pass, reads one page of
+//! the feed ([`PimdirIndexFeedRead`]) with what the index holds of it
+//! ([`PimdirIndexHeldRead`]), the bodies it extracts and expands
+//! ([`PimdirIndexBodyRead`]) and the summaries a bodiless or unreadable
+//! item is indexed from ([`PimdirIndexSummaryRead`]), then relinks the
+//! threads the page touched ([`PimdirIndexMessageRead`]), pruning first
+//! the thread of a message that left ([`PimdirIndexThreadRead`]). The run
+//! that exhausts the feed also reconciles what the store no longer holds
+//! ([`PimdirIndexGoneRead`]). Every write is a [`PimdirIndexOp`] naming the
+//! index's rows, its text already folded (SEARCH §5), which a consumer
+//! maps to its own shape's statements.
 //!
-//! One run is one transaction: a consumer answers every yield of a run
+//! One run is one transaction: a consumer answers every request of a run
 //! inside one write transaction on the index, the store read in it as one
-//! snapshot, and commits when the run completes. [`Writes`] comes before
-//! any read the ops it carries change the answer of, so a consumer
+//! snapshot, and commits when the run completes. [`PimdirIndexWrite`] comes
+//! before any read the ops it carries change the answer of, so a consumer
 //! applies them in order as they come and reads its own writes. A run
 //! completes with the cursor it recorded and whether the feed was
 //! exhausted, so a caller runs again or stops within its deadline.
@@ -35,18 +37,6 @@
 //! another of either is rebuilt, or every body it holds extracted and
 //! every calendar item expanded again, whatever its shape.
 //!
-//! [`WantsIndexState`]: PimdirIndexRefreshYield::WantsIndexState
-//! [`WantsReexpand`]: PimdirIndexRefreshYield::WantsReexpand
-//! [`WantsFeed`]: PimdirIndexRefreshYield::WantsFeed
-//! [`WantsHeld`]: PimdirIndexRefreshYield::WantsHeld
-//! [`WantsBodies`]: PimdirIndexRefreshYield::WantsBodies
-//! [`WantsSummaries`]: PimdirIndexRefreshYield::WantsSummaries
-//! [`WantsMessages`]: PimdirIndexRefreshYield::WantsMessages
-//! [`WantsGone`]: PimdirIndexRefreshYield::WantsGone
-//! [`WantsMissing`]: PimdirIndexRefreshYield::WantsMissing
-//! [`WantsThreadRows`]: PimdirIndexRefreshYield::WantsThreadRows
-//! [`Writes`]: PimdirIndexRefreshYield::Writes
-
 use core::mem;
 
 use alloc::{
@@ -56,11 +46,16 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{
+    io::Io,
+    slot::Route,
+    vocab,
+    vocab::{Request, Yields},
+};
 use log::{debug, trace};
 
 use crate::{
     codec,
-    coroutine::{PimdirArgError, PimdirCoroutineState},
     object::PimdirHash,
     placement::{PimdirFlags, PimdirLinkId},
     search::{
@@ -73,13 +68,18 @@ use crate::{
     summary::{PimdirAddress, PimdirAddressRole, PimdirSummary, file, time},
 };
 
-/// The most bodies one [`WantsBodies`](PimdirIndexRefreshYield::WantsBodies)
-/// asks for, so a consumer holds a bounded number of them at once.
+/// The most bodies one [`PimdirIndexBodyRead`] asks for, so a consumer
+/// holds a bounded number of them at once.
 pub const BODIES_MAX: usize = 16;
 
-/// I/O-free coroutine folding one batch of a store's change feed into its
-/// index (SEARCH §4).
-pub struct PimdirIndexRefresh {
+/// What a refresh runs on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirIndexRefreshParams {
+    /// The instant the horizon is drawn around, in Unix seconds (SEARCH
+    /// §7).
+    pub now: i64,
+    /// The most feed rows the run folds, one at least.
+    pub batch: usize,
     /// The IANA zone floating times and dates are read in (SEARCH §7),
     /// [`FLOATING_ZONE`](coverage::FLOATING_ZONE) unless the indexer
     /// states another: one other than the index records re-expands every
@@ -89,10 +89,88 @@ pub struct PimdirIndexRefresh {
     /// not be read (`load_missing_items`, SEARCH §4), as the first run of a
     /// pass does; true unless set otherwise.
     pub missing: bool,
+}
+
+impl PimdirIndexRefreshParams {
+    /// The params folding at most `batch` feed rows around `now`.
+    pub fn new(now: i64, batch: usize) -> Self {
+        Self {
+            now,
+            batch,
+            floating_zone: coverage::FLOATING_ZONE.into(),
+            missing: true,
+        }
+    }
+}
+
+/// Folds one batch of a store's change feed into its index (SEARCH §4).
+///
+/// The ops derived so far are written before each read, so its answer sees
+/// them, and with the cursor before the run completes: the last request is
+/// always a [`PimdirIndexWrite`].
+pub async fn pimdir_index_refresh<V: PimdirIndexIo>(
+    io: Io<V>,
+    params: PimdirIndexRefreshParams,
+) -> PimdirIndexRefreshOutput {
+    let missing = params.missing;
+    let mut run = RefreshRun::new(params);
+
+    debug!("read the index state");
+    let meta = io
+        .r#yield::<PimdirIndexMetaRead, _, _>((), |meta| meta)
+        .await;
+    trace!("index state: {meta:?}");
+    if let Some((old, new)) = run.roll(meta) {
+        run.reexpand(io, old, new).await;
+    }
+
+    if missing {
+        run.flush(io).await;
+        let rows = io
+            .r#yield::<PimdirIndexMissingRead, _, _>((), |rows| rows)
+            .await;
+        debug!("fold {} row(s) whose body was not read", rows.len());
+        run.fold(io, rows, true).await;
+    }
+
+    run.flush(io).await;
+    let params = PimdirIndexFeedParams {
+        since: run.meta.store_change,
+        limit: run.batch,
+    };
+    let rows = io
+        .r#yield::<PimdirIndexFeedRead, _, _>(params, |rows| rows)
+        .await;
+    debug!("fold {} feed row(s)", rows.len());
+    run.full = rows.len() >= run.batch;
+    run.end = rows.last().map(|row| row.changed);
+    run.output.folded += rows.len() as u64;
+    run.fold(io, rows, false).await;
+
+    if !run.full && run.meta.purges != run.meta.store_purges {
+        debug!("reconcile index keys");
+        run.reconcile(io).await;
+    }
+    if !run.touched.is_empty() {
+        debug!("relink {} message(s)", run.touched.len());
+        run.relink(io).await;
+    }
+
+    run.finish();
+    run.flush(io).await;
+    debug!(
+        "refreshed one batch: {} row(s) folded, cursor {}",
+        run.output.folded, run.output.cursor
+    );
+    run.output
+}
+
+/// The state of one refresh.
+struct RefreshRun {
+    floating_zone: String,
     now: i64,
     batch: usize,
-    state: State,
-    /// The ops not yielded yet.
+    /// The ops not written yet.
     ops: Vec<PimdirIndexOp>,
     output: PimdirIndexRefreshOutput,
     meta: PimdirIndexMeta,
@@ -113,20 +191,16 @@ pub struct PimdirIndexRefresh {
     heads: Heads,
 }
 
-impl PimdirIndexRefresh {
-    /// Creates a run folding at most `batch` feed rows, its horizon drawn
-    /// around `now` (Unix seconds, SEARCH §7).
-    pub fn new(now: i64, batch: usize) -> Self {
+impl RefreshRun {
+    fn new(params: PimdirIndexRefreshParams) -> Self {
         Self {
-            floating_zone: coverage::FLOATING_ZONE.into(),
-            missing: true,
-            now,
-            batch: batch.max(1),
-            state: State::Start,
+            floating_zone: params.floating_zone,
+            now: params.now,
+            batch: params.batch.max(1),
             ops: Vec::new(),
             output: PimdirIndexRefreshOutput::default(),
             meta: PimdirIndexMeta::default(),
-            horizon: Horizon::around(now),
+            horizon: Horizon::around(params.now),
             end: None,
             full: false,
             put: BTreeSet::new(),
@@ -136,193 +210,55 @@ impl PimdirIndexRefresh {
         }
     }
 
-    /// Advances one step, with the arg matching the previous yield;
-    /// [`None`] on the initial call only.
-    pub fn resume(
-        &mut self,
-        arg: Option<PimdirIndexRefreshArg>,
-    ) -> PimdirCoroutineState<
-        PimdirIndexRefreshYield,
-        Result<PimdirIndexRefreshOutput, PimdirArgError>,
-    > {
-        let state = mem::replace(&mut self.state, State::Done);
-        match (state, arg) {
-            (State::Start, None) => {
-                debug!("read the index state");
-                self.state = State::ReadingMeta;
-                PimdirCoroutineState::Yielded(PimdirIndexRefreshYield::WantsIndexState)
-            }
-            (State::ReadingMeta, Some(PimdirIndexRefreshArg::IndexState(meta))) => {
-                trace!("index state: {meta:?}");
-                self.roll(meta)
-            }
-            (State::ListingReexpand { new }, Some(PimdirIndexRefreshArg::Reexpand(keys))) => {
-                debug!("re-expand {} calendar item(s)", keys.len());
-                if keys.is_empty() {
-                    self.record(new);
-                    return self.refold();
-                }
-                let want = PimdirIndexRefreshYield::WantsHeld {
-                    placements: keys.clone(),
-                    objects: Vec::new(),
-                };
-                self.ask(want, State::ReadingReexpandHeld { new, keys })
-            }
-            (
-                State::ReadingReexpandHeld { new, keys },
-                Some(PimdirIndexRefreshArg::Held { placements, .. }),
-            ) => {
-                let held: BTreeMap<PimdirIndexKey, Option<PimdirHash>> = placements
-                    .into_iter()
-                    .map(|placement| (placement.key(), placement.hash))
-                    .collect();
-                let items: Vec<(PimdirIndexKey, Option<PimdirHash>)> = keys
-                    .into_iter()
-                    .map(|key| {
-                        let hash = held.get(&key).cloned().flatten();
-                        (key, hash)
-                    })
-                    .collect();
-                let queue: BTreeSet<PimdirHash> =
-                    items.iter().filter_map(|(_, hash)| hash.clone()).collect();
-                let reexpand = Reexpand {
-                    new,
-                    items,
-                    queue: queue.into_iter().collect(),
-                    asked: Vec::new(),
-                    derived: BTreeMap::new(),
-                };
-                self.reexpand(Box::new(reexpand))
-            }
-            (State::Expanding(mut reexpand), Some(PimdirIndexRefreshArg::Bodies(bodies))) => {
-                for hash in mem::take(&mut reexpand.asked) {
-                    if let Some(body) = bodies.get(&hash) {
-                        let derived = reexpand.new.occurrences(body, &self.floating_zone);
-                        reexpand.derived.insert(hash, derived);
-                    }
-                }
-                self.reexpand(reexpand)
-            }
-            (State::ReadingMissing, Some(PimdirIndexRefreshArg::Feed(rows))) => {
-                debug!("fold {} row(s) whose body was not read", rows.len());
-                self.fold(rows, After::Missing)
-            }
-            (State::ReadingFeed, Some(PimdirIndexRefreshArg::Feed(rows))) => {
-                debug!("fold {} feed row(s)", rows.len());
-                self.full = rows.len() >= self.batch;
-                self.end = rows.last().map(|row| row.changed);
-                self.output.folded += rows.len() as u64;
-                self.fold(rows, After::Feed)
-            }
-            (
-                State::ReadingHeld(mut fold),
-                Some(PimdirIndexRefreshArg::Held {
-                    placements,
-                    objects,
-                }),
-            ) => {
-                fold.held = placements
-                    .into_iter()
-                    .map(|placement| (placement.key(), placement))
-                    .collect();
-                fold.indexed = objects;
-                fold.plan(&self.put);
-                self.bodies(fold)
-            }
-            (State::ReadingBodies(mut fold), Some(PimdirIndexRefreshArg::Bodies(bodies))) => {
-                fold.read(&bodies, &self.horizon, &self.floating_zone, &mut self.heads);
-                self.bodies(fold)
-            }
-            (State::ReadingSummaries(mut fold), Some(PimdirIndexRefreshArg::Summaries(found))) => {
-                fold.summaries = found;
-                self.emit(*fold)
-            }
-            (State::ReadingGone, Some(PimdirIndexRefreshArg::Gone(gone))) => {
-                debug!(
-                    "drop {} placement(s) and {} object(s) the store no longer holds",
-                    gone.placements.len(),
-                    gone.objects.len()
-                );
-                self.output.reconciled = true;
-                for placement in gone.placements {
-                    self.touched.insert(placement.link_id.0);
-                    self.unplaced.extend(placement.hash);
-                    self.output.removed += 1;
-                    self.ops.push(PimdirIndexOp::DropPlacement {
-                        collection: placement.collection,
-                        seq: placement.seq,
-                    });
-                }
-                self.drop_unplaced();
-                self.ops
-                    .extend(gone.objects.into_iter().map(PimdirIndexOp::DropObject));
-                self.relink_touched()
-            }
-            (State::Relinking(mut relink), Some(PimdirIndexRefreshArg::Messages(mut read))) => {
-                for link_id in mem::take(&mut relink.messages) {
-                    let message = read.remove(&link_id).unwrap_or_default();
-                    relink.nodes.insert(link_id, message);
-                }
-                self.relink(relink)
-            }
-            (State::Relinking(mut relink), Some(PimdirIndexRefreshArg::ThreadRows(rows))) => {
-                trace!("{} message row(s) left in the pruned threads", rows.len());
-                relink.seeds = rows.into_iter().map(|row| row.link_id).collect();
-                // NOTE: the prune changed the rows read so far.
-                relink.nodes.clear();
-                let messages: BTreeSet<&String> =
-                    self.touched.iter().chain(&relink.seeds).collect();
-                relink.messages = messages.into_iter().cloned().collect();
-                let want = PimdirIndexRefreshYield::WantsMessages {
-                    link_ids: relink.messages.clone(),
-                };
-                self.ask(want, State::Relinking(relink))
-            }
-            (State::Relinking(mut relink), Some(PimdirIndexRefreshArg::Bodies(bodies))) => {
-                for hash in mem::take(&mut relink.bodies) {
-                    let head = bodies.get(&hash).and_then(|body| thread::parent(body));
-                    relink.heads.insert(hash, head);
-                }
-                self.relink(relink)
-            }
-            (State::Writing(then), Some(PimdirIndexRefreshArg::Written)) => {
-                let (want, next) = *then;
-                self.state = next;
-                PimdirCoroutineState::Yielded(want)
-            }
-            (State::Finishing, Some(PimdirIndexRefreshArg::Written)) => {
-                debug!(
-                    "refreshed one batch: {} row(s) folded, cursor {}",
-                    self.output.folded, self.output.cursor
-                );
-                PimdirCoroutineState::Complete(Ok(self.output))
-            }
-            (State::Done, _) | (_, Some(_)) => {
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg))
-            }
-            (_, None) => PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)),
-        }
-    }
-
-    /// Asks `want` once the ops pending are written, so its answer sees
-    /// them, the run going on in `next`.
-    fn ask(&mut self, want: PimdirIndexRefreshYield, next: State) -> Step {
+    /// Writes the ops pending, if any: called before every read, so its
+    /// answer sees them.
+    async fn flush<V: PimdirIndexIo>(&mut self, io: Io<V>) {
         if self.ops.is_empty() {
-            self.state = next;
-            return PimdirCoroutineState::Yielded(want);
+            return;
         }
 
         let ops = mem::take(&mut self.ops);
         trace!("write {} index op(s)", ops.len());
-        self.state = State::Writing(Box::new((want, next)));
-        PimdirCoroutineState::Yielded(PimdirIndexRefreshYield::Writes(ops))
+        io.r#yield::<PimdirIndexWrite, _, _>(ops, |()| ()).await;
+    }
+
+    /// Reads bodies once the ops pending are written.
+    async fn read_bodies<V: PimdirIndexIo>(
+        &mut self,
+        io: Io<V>,
+        hashes: Vec<PimdirHash>,
+    ) -> BTreeMap<PimdirHash, Vec<u8>> {
+        self.flush(io).await;
+        io.r#yield::<PimdirIndexBodyRead, _, _>(hashes, |bodies| bodies)
+            .await
+    }
+
+    /// Reads messages once the ops pending are written, one the index
+    /// knows nothing of answered empty.
+    async fn read_messages<V: PimdirIndexIo>(
+        &mut self,
+        io: Io<V>,
+        link_ids: Vec<String>,
+    ) -> Vec<(String, PimdirIndexMessage)> {
+        self.flush(io).await;
+        let mut read = io
+            .r#yield::<PimdirIndexMessageRead, _, _>(link_ids.clone(), |read| read)
+            .await;
+        link_ids
+            .into_iter()
+            .map(|link_id| {
+                let message = read.remove(&link_id).unwrap_or_default();
+                (link_id, message)
+            })
+            .collect()
     }
 
     /// Rolls the horizon to the one around `now` when it moved by a day or
-    /// more, re-expanding what `items_to_reexpand` names when it rolled,
-    /// the time zone database names another version than the one recorded
-    /// or the floating zone is another (SEARCH §7), then folds.
-    fn roll(&mut self, meta: PimdirIndexMeta) -> Step {
+    /// more, answering the horizons to re-expand what `items_to_reexpand`
+    /// names between when it rolled, the time zone database names another
+    /// version than the one recorded or the floating zone is another
+    /// (SEARCH §7).
+    fn roll(&mut self, meta: PimdirIndexMeta) -> Option<(Horizon, Horizon)> {
         let around = Horizon::around(self.now);
         let version = occurrence::tzdb_version();
         let old = meta.horizon.as_ref().and_then(|horizon| {
@@ -336,12 +272,12 @@ impl PimdirIndexRefresh {
 
         let Some(old) = old else {
             self.record(around);
-            return self.refold();
+            return None;
         };
         let rolled = (around.start - old.start).abs() >= occurrence::ROLL;
         if !rolled && !moved {
             self.horizon = old;
-            return self.refold();
+            return None;
         }
 
         let new = if rolled { around } else { old };
@@ -352,13 +288,7 @@ impl PimdirIndexRefresh {
             self.floating_zone
         );
         self.horizon = new;
-        let want = PimdirIndexRefreshYield::WantsReexpand {
-            old: PimdirIndexHorizon::from(old),
-            new: PimdirIndexHorizon::from(new),
-            tzdb_version: version.into(),
-            floating_zone: self.floating_zone.clone(),
-        };
-        self.ask(want, State::ListingReexpand { new })
+        Some((old, new))
     }
 
     /// Records the horizon, the time zone database version and the
@@ -374,26 +304,62 @@ impl PimdirIndexRefresh {
             .push(PimdirIndexOp::SetFloatingZone(self.floating_zone.clone()));
     }
 
-    /// Asks the next bodies a re-expansion needs, else replaces the
-    /// occurrences of every item it names and records the new horizon. An
-    /// item whose body could not be read keeps the occurrences it has and
-    /// is recorded missing, so the next pass expands it again (SEARCH §4).
-    fn reexpand(&mut self, mut reexpand: Box<Reexpand>) -> Step {
-        let take = reexpand.queue.len().min(BODIES_MAX);
-        if take > 0 {
-            reexpand.asked = reexpand.queue.drain(..take).collect();
-            let want = PimdirIndexRefreshYield::WantsBodies {
-                hashes: reexpand.asked.clone(),
-            };
-            return self.ask(want, State::Expanding(reexpand));
+    /// Replaces the occurrences of every item the horizon moving from `old`
+    /// to `new` re-expands and records the new one. An item whose body
+    /// could not be read keeps the occurrences it has and is recorded
+    /// missing, so the next pass expands it again (SEARCH §4).
+    async fn reexpand<V: PimdirIndexIo>(&mut self, io: Io<V>, old: Horizon, new: Horizon) {
+        self.flush(io).await;
+        let params = PimdirIndexReexpandParams {
+            old: PimdirIndexHorizon::from(old),
+            new: PimdirIndexHorizon::from(new),
+            tzdb_version: occurrence::tzdb_version().into(),
+            floating_zone: self.floating_zone.clone(),
+        };
+        let keys = io
+            .r#yield::<PimdirIndexReexpandRead, _, _>(params, |keys| keys)
+            .await;
+        debug!("re-expand {} calendar item(s)", keys.len());
+        if keys.is_empty() {
+            self.record(new);
+            return;
         }
 
-        let Reexpand {
-            new,
-            items,
-            derived,
-            ..
-        } = *reexpand;
+        self.flush(io).await;
+        let params = PimdirIndexHeldParams {
+            placements: keys.clone(),
+            objects: Vec::new(),
+        };
+        let held = io
+            .r#yield::<PimdirIndexHeldRead, _, _>(params, |held| held)
+            .await;
+        let held: BTreeMap<PimdirIndexKey, Option<PimdirHash>> = held
+            .placements
+            .into_iter()
+            .map(|placement| (placement.key(), placement.hash))
+            .collect();
+        let items: Vec<(PimdirIndexKey, Option<PimdirHash>)> = keys
+            .into_iter()
+            .map(|key| {
+                let hash = held.get(&key).cloned().flatten();
+                (key, hash)
+            })
+            .collect();
+
+        let queue: BTreeSet<PimdirHash> =
+            items.iter().filter_map(|(_, hash)| hash.clone()).collect();
+        let queue: Vec<PimdirHash> = queue.into_iter().collect();
+        let mut derived: BTreeMap<PimdirHash, Expansion> = BTreeMap::new();
+        for asked in queue.chunks(BODIES_MAX) {
+            let bodies = self.read_bodies(io, asked.to_vec()).await;
+            for hash in asked {
+                if let Some(body) = bodies.get(hash) {
+                    let expansion = new.occurrences(body, &self.floating_zone);
+                    derived.insert(hash.clone(), expansion);
+                }
+            }
+        }
+
         for (key, hash) in items {
             let op = match hash {
                 None => self.occurrences(&key, None),
@@ -411,7 +377,6 @@ impl PimdirIndexRefresh {
             self.ops.push(op);
         }
         self.record(new);
-        self.refold()
     }
 
     /// The op replacing one placement's occurrences and cut with those
@@ -447,28 +412,19 @@ impl PimdirIndexRefresh {
         }
     }
 
-    /// Folds again the placements whose body could not be read when the
-    /// run begins a pass (SEARCH §4), else reads the feed.
-    fn refold(&mut self) -> Step {
-        match self.missing {
-            true => self.ask(PimdirIndexRefreshYield::WantsMissing, State::ReadingMissing),
-            false => self.feed(),
-        }
-    }
-
-    /// Reads one page of the feed above the cursor.
-    fn feed(&mut self) -> Step {
-        let want = PimdirIndexRefreshYield::WantsFeed {
-            since: self.meta.store_change,
-            limit: self.batch,
-        };
-        self.ask(want, State::ReadingFeed)
-    }
-
-    /// Reads what the index holds of `rows`, so they are folded.
-    fn fold(&mut self, rows: Vec<PimdirIndexFeedRow>, after: After) -> Step {
+    /// Folds `rows`, reading what the index holds of them, the bodies they
+    /// need, then the summaries they lack.
+    ///
+    /// `owing` says the rows are those recorded missing, rather than a page
+    /// of the feed.
+    async fn fold<V: PimdirIndexIo>(
+        &mut self,
+        io: Io<V>,
+        rows: Vec<PimdirIndexFeedRow>,
+        owing: bool,
+    ) {
         if rows.is_empty() {
-            return self.after(after);
+            return;
         }
 
         let placements: BTreeSet<PimdirIndexKey> =
@@ -480,46 +436,36 @@ impl PimdirIndexRefresh {
             .filter(|hash| !self.put.contains(*hash))
             .cloned()
             .collect();
-        let want = PimdirIndexRefreshYield::WantsHeld {
+        self.flush(io).await;
+        let params = PimdirIndexHeldParams {
             placements: placements.into_iter().collect(),
             objects: objects.into_iter().collect(),
         };
-        let fold = Fold {
-            rows,
-            after,
-            held: BTreeMap::new(),
-            indexed: BTreeSet::new(),
-            extract: BTreeMap::new(),
-            expand: BTreeSet::new(),
-            queue: Vec::new(),
-            asked: Vec::new(),
-            extracted: BTreeMap::new(),
-            derived: BTreeMap::new(),
-            summaries: BTreeMap::new(),
-        };
-        self.ask(want, State::ReadingHeld(Box::new(fold)))
-    }
+        let held = io
+            .r#yield::<PimdirIndexHeldRead, _, _>(params, |held| held)
+            .await;
 
-    /// Asks the next bodies a fold needs, else the summaries it lacks,
-    /// else folds.
-    fn bodies(&mut self, mut fold: Box<Fold>) -> Step {
-        let take = fold.queue.len().min(BODIES_MAX);
-        if take > 0 {
-            fold.asked = fold.queue.drain(..take).collect();
-            let want = PimdirIndexRefreshYield::WantsBodies {
-                hashes: fold.asked.clone(),
-            };
-            return self.ask(want, State::ReadingBodies(fold));
+        let mut fold = Fold::new(rows, held);
+        let queue = fold.plan(&self.put, owing);
+        for asked in queue.chunks(BODIES_MAX) {
+            let bodies = self.read_bodies(io, asked.to_vec()).await;
+            fold.read(
+                asked,
+                &bodies,
+                &self.horizon,
+                &self.floating_zone,
+                &mut self.heads,
+            );
         }
 
         let lacking = fold.lacking(&self.put);
-        if lacking.is_empty() {
-            return self.emit(*fold);
+        if !lacking.is_empty() {
+            self.flush(io).await;
+            fold.summaries = io
+                .r#yield::<PimdirIndexSummaryRead, _, _>(lacking, |found| found)
+                .await;
         }
-        let want = PimdirIndexRefreshYield::WantsSummaries {
-            placements: lacking,
-        };
-        self.ask(want, State::ReadingSummaries(fold))
+        self.emit(fold);
     }
 
     /// Folds every row of a page (SEARCH §4): a gone row loses its
@@ -537,7 +483,7 @@ impl PimdirIndexRefresh {
     /// A calendar row recorded missing is expanded whatever the index
     /// holds of it, and one whose expansion could not read its body stays
     /// recorded, keeping the occurrences of that same body.
-    fn emit(&mut self, mut fold: Fold) -> Step {
+    fn emit(&mut self, mut fold: Fold) {
         let mut rows = mem::take(&mut fold.rows);
         for row in &mut rows {
             if let Some(summary) = row.summary.take() {
@@ -677,8 +623,6 @@ impl PimdirIndexRefresh {
             });
         }
         self.drop_unplaced();
-
-        self.after(fold.after)
     }
 
     /// Drops each body a placement left or moved off once no placement
@@ -692,105 +636,112 @@ impl PimdirIndexRefresh {
         }
     }
 
-    /// What follows a folded page: the placements folded again read the
-    /// feed; a full page relinks and records its cursor; the last one first
-    /// reconciles keys when the store's purge count moved, a rename
-    /// counting there (SEARCH §4), then relinks and records.
-    fn after(&mut self, after: After) -> Step {
-        match after {
-            After::Missing => self.feed(),
-            After::Feed if self.full => self.relink_touched(),
-            After::Feed if self.meta.purges != self.meta.store_purges => {
-                debug!("reconcile index keys");
-                self.ask(PimdirIndexRefreshYield::WantsGone, State::ReadingGone)
-            }
-            After::Feed => self.relink_touched(),
+    /// Drops the keys the store no longer holds, asked by the run
+    /// exhausting the feed when the store's purge count moved, a rename
+    /// counting there (SEARCH §4).
+    async fn reconcile<V: PimdirIndexIo>(&mut self, io: Io<V>) {
+        self.flush(io).await;
+        let gone = io
+            .r#yield::<PimdirIndexGoneRead, _, _>((), |gone| gone)
+            .await;
+        debug!(
+            "drop {} placement(s) and {} object(s) the store no longer holds",
+            gone.placements.len(),
+            gone.objects.len()
+        );
+        self.output.reconciled = true;
+        for placement in gone.placements {
+            self.touched.insert(placement.link_id.0);
+            self.unplaced.extend(placement.hash);
+            self.output.removed += 1;
+            self.ops.push(PimdirIndexOp::DropPlacement {
+                collection: placement.collection,
+                seq: placement.seq,
+            });
         }
+        self.drop_unplaced();
+        self.ops
+            .extend(gone.objects.into_iter().map(PimdirIndexOp::DropObject));
     }
 
-    /// Reads the messages the run touched, so they are relinked; records
-    /// the cursor when none was.
-    fn relink_touched(&mut self) -> Step {
-        if self.touched.is_empty() {
-            return self.finish();
-        }
-        debug!("relink {} message(s)", self.touched.len());
-        let relink = Relink {
-            nodes: BTreeMap::new(),
-            heads: mem::take(&mut self.heads),
-            messages: self.touched.iter().cloned().collect(),
-            bodies: Vec::new(),
-            pruned: false,
-            threads: BTreeSet::new(),
-            seeds: BTreeSet::new(),
-        };
-        let want = PimdirIndexRefreshYield::WantsMessages {
-            link_ids: relink.messages.clone(),
-        };
-        self.ask(want, State::Relinking(Box::new(relink)))
-    }
-
-    /// Relinks over the messages read so far, asking what it still needs,
+    /// Relinks the messages the run touched, reading what that takes,
     /// once the thread of every touched message no placement holds any
-    /// more is pruned (SEARCH §9): its rows no member holds name no parent
-    /// and those no row names go, what is left read again to be re-keyed.
-    fn relink(&mut self, mut relink: Box<Relink>) -> Step {
-        if !relink.pruned {
-            relink.pruned = true;
-            let threads: BTreeSet<String> = self
-                .touched
-                .iter()
-                .filter_map(|link_id| relink.nodes.get(link_id))
-                .filter(|node| node.presence.is_none())
-                .filter_map(|node| Some(node.row.as_ref()?.thread.clone()))
-                .collect();
-            if !threads.is_empty() {
-                debug!("prune {} thread(s) a message left", threads.len());
-                self.ops
-                    .extend(threads.iter().cloned().map(PimdirIndexOp::PruneThread));
-                let want = PimdirIndexRefreshYield::WantsThreadRows {
-                    threads: threads.iter().cloned().collect(),
-                };
-                relink.threads = threads;
-                return self.ask(want, State::Relinking(relink));
-            }
+    /// more is pruned (SEARCH §9).
+    async fn relink<V: PimdirIndexIo>(&mut self, io: Io<V>) {
+        let mut heads = mem::take(&mut self.heads);
+        let touched = self.touched.iter().cloned().collect();
+        let mut nodes: BTreeMap<String, PimdirIndexMessage> = BTreeMap::new();
+        nodes.extend(self.read_messages(io, touched).await);
+
+        let threads = self.left(&nodes);
+        let mut seeds = BTreeSet::new();
+        if !threads.is_empty() {
+            seeds = self.prune(io, &threads).await;
+            let messages: BTreeSet<&String> = self.touched.iter().chain(&seeds).collect();
+            let messages = messages.into_iter().cloned().collect();
+            nodes.clear();
+            nodes.extend(self.read_messages(io, messages).await);
         }
 
-        match thread::relink(&relink.nodes, &relink.heads, &self.touched, &relink.seeds) {
-            Ok(ops) => {
-                self.ops.extend(ops);
-                // NOTE: a pruned thread left with no row is no seed's, so
-                // the rethread never meets it.
-                self.ops.extend(
-                    mem::take(&mut relink.threads)
-                        .into_iter()
-                        .map(PimdirIndexOp::DropThread),
-                );
-                self.finish()
-            }
-            Err(need) if !need.messages.is_empty() => {
+        let ops = loop {
+            let need = match thread::relink(&nodes, &heads, &self.touched, &seeds) {
+                Ok(ops) => break ops,
+                Err(need) => need,
+            };
+            if need.messages.is_empty() {
+                let asked: Vec<PimdirHash> = need.bodies.into_iter().take(BODIES_MAX).collect();
+                let bodies = self.read_bodies(io, asked.clone()).await;
+                for hash in asked {
+                    let head = bodies.get(&hash).and_then(|body| thread::parent(body));
+                    heads.insert(hash, head);
+                }
+            } else {
                 trace!("relink reads {} more message(s)", need.messages.len());
-                relink.messages = need.messages.into_iter().collect();
-                let want = PimdirIndexRefreshYield::WantsMessages {
-                    link_ids: relink.messages.clone(),
-                };
-                self.ask(want, State::Relinking(relink))
+                let messages = need.messages.into_iter().collect();
+                nodes.extend(self.read_messages(io, messages).await);
             }
-            Err(need) => {
-                relink.bodies = need.bodies.into_iter().take(BODIES_MAX).collect();
-                let want = PimdirIndexRefreshYield::WantsBodies {
-                    hashes: relink.bodies.clone(),
-                };
-                self.ask(want, State::Relinking(relink))
-            }
-        }
+        };
+        self.ops.extend(ops);
+        self.ops
+            .extend(threads.into_iter().map(PimdirIndexOp::DropThread));
+    }
+
+    /// The threads touched messages no placement holds any more left.
+    fn left(&self, nodes: &BTreeMap<String, PimdirIndexMessage>) -> BTreeSet<String> {
+        self.touched
+            .iter()
+            .filter_map(|link_id| nodes.get(link_id))
+            .filter(|node| node.presence.is_none())
+            .filter_map(|node| Some(node.row.as_ref()?.thread.clone()))
+            .collect()
+    }
+
+    /// Prunes `threads` (SEARCH §9): their rows no member holds name no
+    /// parent and those no row names go. What is left is answered, to be
+    /// re-keyed; a thread left with no row is no seed's, so the rethread
+    /// never meets it and it is dropped after.
+    async fn prune<V: PimdirIndexIo>(
+        &mut self,
+        io: Io<V>,
+        threads: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        debug!("prune {} thread(s) a message left", threads.len());
+        self.ops
+            .extend(threads.iter().cloned().map(PimdirIndexOp::PruneThread));
+        self.flush(io).await;
+        let threads = threads.iter().cloned().collect();
+        let rows = io
+            .r#yield::<PimdirIndexThreadRead, _, _>(threads, |rows| rows)
+            .await;
+        trace!("{} message row(s) left in the pruned threads", rows.len());
+        rows.into_iter().map(|row| row.link_id).collect()
     }
 
     /// Records the cursor the run reached, with the purge count the last
     /// completed pass recorded for a full page, a batch never moving it,
     /// and the one the store held before the run for the last one (SEARCH
-    /// §4), and writes what is pending.
-    fn finish(&mut self) -> Step {
+    /// §4).
+    fn finish(&mut self) {
         let op = match self.full {
             true => {
                 self.output.cursor = self.end.unwrap_or(self.meta.store_change);
@@ -812,135 +763,247 @@ impl PimdirIndexRefresh {
             }
         };
         self.ops.push(op);
-
-        let ops = mem::take(&mut self.ops);
-        trace!("write {} index op(s) and the cursor", ops.len());
-        self.state = State::Finishing;
-        PimdirCoroutineState::Yielded(PimdirIndexRefreshYield::Writes(ops))
     }
 }
 
-/// What a run asks of its consumer, each answered by the
-/// [`PimdirIndexRefreshArg`] it names.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PimdirIndexRefreshYield {
-    /// The index's `index_meta` with the store's change cursor, answered
-    /// by [`IndexState`](PimdirIndexRefreshArg::IndexState).
-    WantsIndexState,
-    /// The calendar items a horizon roll, a new time zone database or
-    /// another floating zone re-expands (`items_to_reexpand`, SEARCH §7),
-    /// answered by [`Reexpand`](PimdirIndexRefreshArg::Reexpand).
-    WantsReexpand {
-        /// The horizon in force.
-        old: PimdirIndexHorizon,
-        /// The horizon the run records, the old one when only a zone
-        /// moved.
-        new: PimdirIndexHorizon,
-        /// The version of the time zone database in use.
-        tzdb_version: String,
-        /// The zone floating times and dates are read in.
-        floating_zone: String,
-    },
-    /// The placements whose body the index could not read (`missing`,
-    /// `load_missing_items`, SEARCH §4), as the feed answers a row,
-    /// answered by [`Feed`](PimdirIndexRefreshArg::Feed): each is folded
-    /// again, whether or not the store stamped it again.
-    WantsMissing,
-    /// The store's feed above a stamp in stamp order (`load_changed_items`,
-    /// STORAGE §4.5), answered by [`Feed`](PimdirIndexRefreshArg::Feed).
-    WantsFeed {
-        /// The stamp the rows lie above.
-        since: i64,
-        /// The most rows answered.
-        limit: usize,
-    },
-    /// What the index holds of these placements and objects, answered by
-    /// [`Held`](PimdirIndexRefreshArg::Held).
-    WantsHeld {
-        /// The placements, by key.
-        placements: Vec<PimdirIndexKey>,
-        /// The bodies, by hash.
-        objects: Vec<PimdirHash>,
-    },
-    /// The bytes of these bodies, answered by
-    /// [`Bodies`](PimdirIndexRefreshArg::Bodies); at most [`BODIES_MAX`].
-    WantsBodies {
-        /// The bodies, by hash.
-        hashes: Vec<PimdirHash>,
-    },
-    /// The summaries of these live items, answered by
-    /// [`Summaries`](PimdirIndexRefreshArg::Summaries): one a body was not
-    /// read for, or none of a parser could read.
-    WantsSummaries {
-        /// The items, by placement key.
-        placements: Vec<PimdirIndexKey>,
-    },
-    /// What the index holds of these message ids (SEARCH §9), answered by
-    /// [`Messages`](PimdirIndexRefreshArg::Messages).
-    WantsMessages {
-        /// The message ids.
-        link_ids: Vec<String>,
-    },
-    /// The message rows left in these threads once pruned (`thread_rows`,
-    /// SEARCH §9), answered by
-    /// [`ThreadRows`](PimdirIndexRefreshArg::ThreadRows): what the
-    /// re-keying reads.
-    WantsThreadRows {
-        /// The thread ids.
-        threads: Vec<String>,
-    },
-    /// What the index holds and the store no longer does
-    /// (`placements_gone`, `objects_gone`), answered by
-    /// [`Gone`](PimdirIndexRefreshArg::Gone).
-    ///
-    /// A purge, a collection rename or its delete is a yield of its own
-    /// rather than a row of the feed: the feed pages what the store holds
-    /// by stamp, and a purged item, a collected object, a renamed
-    /// collection's old id or a deleted one leaves no row to page and
-    /// draws no stamp (STORAGE §4.5), so what is gone is a comparison of
-    /// the index with the store, asked once by the run exhausting the feed
-    /// when the purge count, which a rename and a delete move too, moved.
-    WantsGone,
-    /// Apply these ops in order, inside the run's transaction, answered by
-    /// [`Written`](PimdirIndexRefreshArg::Written).
-    Writes(Vec<PimdirIndexOp>),
+/// The slot of the index's requests.
+pub enum PimdirIndexSlot {}
+
+/// Reads the index's `index_meta` with the store's change cursor.
+pub enum PimdirIndexMetaRead {}
+
+impl Request for PimdirIndexMetaRead {
+    type Params = ();
+    type Output<'a> = PimdirIndexMeta;
 }
 
-/// What a consumer answers a [`PimdirIndexRefreshYield`] with.
+impl Route for PimdirIndexMetaRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Lists the calendar items a horizon roll, a new time zone database or
+/// another floating zone re-expands (`items_to_reexpand`, SEARCH §7), by
+/// placement key.
+pub enum PimdirIndexReexpandRead {}
+
+impl Request for PimdirIndexReexpandRead {
+    type Params = PimdirIndexReexpandParams;
+    type Output<'a> = Vec<PimdirIndexKey>;
+}
+
+impl Route for PimdirIndexReexpandRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// What a [`PimdirIndexReexpandRead`] compares.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PimdirIndexRefreshArg {
-    /// Answers [`WantsIndexState`](PimdirIndexRefreshYield::WantsIndexState).
-    IndexState(PimdirIndexMeta),
-    /// Answers [`WantsReexpand`](PimdirIndexRefreshYield::WantsReexpand):
-    /// the items, by placement key.
-    Reexpand(Vec<PimdirIndexKey>),
-    /// Answers [`WantsFeed`](PimdirIndexRefreshYield::WantsFeed) and
-    /// [`WantsMissing`](PimdirIndexRefreshYield::WantsMissing), in stamp
-    /// order.
-    Feed(Vec<PimdirIndexFeedRow>),
-    /// Answers [`WantsHeld`](PimdirIndexRefreshYield::WantsHeld).
-    Held {
-        /// The placement rows the index holds among those asked.
-        placements: Vec<PimdirIndexPlacement>,
-        /// The bodies it holds an `object` row for among those asked.
-        objects: BTreeSet<PimdirHash>,
-    },
-    /// Answers [`WantsBodies`](PimdirIndexRefreshYield::WantsBodies): the
-    /// bodies read, one the blob directory no longer holds left out.
-    Bodies(BTreeMap<PimdirHash, Vec<u8>>),
-    /// Answers [`WantsSummaries`](PimdirIndexRefreshYield::WantsSummaries):
-    /// the summaries found, by placement key.
-    Summaries(BTreeMap<PimdirIndexKey, PimdirIndexSummary>),
-    /// Answers [`WantsMessages`](PimdirIndexRefreshYield::WantsMessages),
-    /// by message id; one the index knows nothing of may be left out.
-    Messages(BTreeMap<String, PimdirIndexMessage>),
-    /// Answers [`WantsThreadRows`](PimdirIndexRefreshYield::WantsThreadRows):
-    /// every message row of the threads asked.
-    ThreadRows(Vec<PimdirIndexThreadRow>),
-    /// Answers [`WantsGone`](PimdirIndexRefreshYield::WantsGone).
-    Gone(PimdirIndexGone),
-    /// Answers [`Writes`](PimdirIndexRefreshYield::Writes) once applied.
-    Written,
+pub struct PimdirIndexReexpandParams {
+    /// The horizon in force.
+    pub old: PimdirIndexHorizon,
+    /// The horizon the run records, the old one when only a zone moved.
+    pub new: PimdirIndexHorizon,
+    /// The version of the time zone database in use.
+    pub tzdb_version: String,
+    /// The zone floating times and dates are read in.
+    pub floating_zone: String,
+}
+
+/// Lists the placements whose body the index could not read (`missing`,
+/// `load_missing_items`, SEARCH §4), as the feed answers a row, in stamp
+/// order: each is folded again, whether or not the store stamped it again.
+pub enum PimdirIndexMissingRead {}
+
+impl Request for PimdirIndexMissingRead {
+    type Params = ();
+    type Output<'a> = Vec<PimdirIndexFeedRow>;
+}
+
+impl Route for PimdirIndexMissingRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Reads the store's feed above a stamp in stamp order
+/// (`load_changed_items`, STORAGE §4.5).
+pub enum PimdirIndexFeedRead {}
+
+impl Request for PimdirIndexFeedRead {
+    type Params = PimdirIndexFeedParams;
+    type Output<'a> = Vec<PimdirIndexFeedRow>;
+}
+
+impl Route for PimdirIndexFeedRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// What a [`PimdirIndexFeedRead`] pages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PimdirIndexFeedParams {
+    /// The stamp the rows lie above.
+    pub since: i64,
+    /// The most rows answered.
+    pub limit: usize,
+}
+
+/// Reads what the index holds of these placements and objects.
+pub enum PimdirIndexHeldRead {}
+
+impl Request for PimdirIndexHeldRead {
+    type Params = PimdirIndexHeldParams;
+    type Output<'a> = PimdirIndexHeld;
+}
+
+impl Route for PimdirIndexHeldRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// What a [`PimdirIndexHeldRead`] asks about.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirIndexHeldParams {
+    /// The placements, by key.
+    pub placements: Vec<PimdirIndexKey>,
+    /// The bodies, by hash.
+    pub objects: Vec<PimdirHash>,
+}
+
+/// What the index holds of what a [`PimdirIndexHeldRead`] asked about.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PimdirIndexHeld {
+    /// The placement rows it holds among those asked.
+    pub placements: Vec<PimdirIndexPlacement>,
+    /// The bodies it holds an `object` row for among those asked.
+    pub objects: BTreeSet<PimdirHash>,
+}
+
+/// Reads the bytes of these bodies, at most [`BODIES_MAX`], one the blob
+/// directory no longer holds left out.
+pub enum PimdirIndexBodyRead {}
+
+impl Request for PimdirIndexBodyRead {
+    type Params = Vec<PimdirHash>;
+    type Output<'a> = BTreeMap<PimdirHash, Vec<u8>>;
+}
+
+impl Route for PimdirIndexBodyRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Reads the summaries of these live items, by placement key: one a body
+/// was not read for, or none of a parser could read.
+pub enum PimdirIndexSummaryRead {}
+
+impl Request for PimdirIndexSummaryRead {
+    type Params = Vec<PimdirIndexKey>;
+    type Output<'a> = BTreeMap<PimdirIndexKey, PimdirIndexSummary>;
+}
+
+impl Route for PimdirIndexSummaryRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Reads what the index holds of these message ids (SEARCH §9), by message
+/// id; one the index knows nothing of may be left out.
+pub enum PimdirIndexMessageRead {}
+
+impl Request for PimdirIndexMessageRead {
+    type Params = Vec<String>;
+    type Output<'a> = BTreeMap<String, PimdirIndexMessage>;
+}
+
+impl Route for PimdirIndexMessageRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Reads every message row left in these threads once pruned
+/// (`thread_rows`, SEARCH §9): what the re-keying reads.
+pub enum PimdirIndexThreadRead {}
+
+impl Request for PimdirIndexThreadRead {
+    type Params = Vec<String>;
+    type Output<'a> = Vec<PimdirIndexThreadRow>;
+}
+
+impl Route for PimdirIndexThreadRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Lists what the index holds and the store no longer does
+/// (`placements_gone`, `objects_gone`).
+///
+/// A purge, a collection rename or its delete is a request of its own
+/// rather than a row of the feed: the feed pages what the store holds by
+/// stamp, and a purged item, a collected object, a renamed collection's old
+/// id or a deleted one leaves no row to page and draws no stamp (STORAGE
+/// §4.5), so what is gone is a comparison of the index with the store,
+/// asked once by the run exhausting the feed when the purge count, which a
+/// rename and a delete move too, moved.
+pub enum PimdirIndexGoneRead {}
+
+impl Request for PimdirIndexGoneRead {
+    type Params = ();
+    type Output<'a> = PimdirIndexGone;
+}
+
+impl Route for PimdirIndexGoneRead {
+    type Slot = PimdirIndexSlot;
+}
+
+/// Applies these ops in order, inside the run's transaction.
+pub enum PimdirIndexWrite {}
+
+impl Request for PimdirIndexWrite {
+    type Params = Vec<PimdirIndexOp>;
+    type Output<'a> = ();
+}
+
+impl Route for PimdirIndexWrite {
+    type Slot = PimdirIndexSlot;
+}
+
+vocab! {
+    PimdirIndexSeam, PimdirIndexYield, PimdirIndexOutput {
+        Meta(PimdirIndexMetaRead),
+        Reexpand(PimdirIndexReexpandRead),
+        Missing(PimdirIndexMissingRead),
+        Feed(PimdirIndexFeedRead),
+        Held(PimdirIndexHeldRead),
+        Bodies(PimdirIndexBodyRead),
+        Summaries(PimdirIndexSummaryRead),
+        Messages(PimdirIndexMessageRead),
+        Threads(PimdirIndexThreadRead),
+        Gone(PimdirIndexGoneRead),
+        Write(PimdirIndexWrite),
+    }
+}
+
+/// What a refresh asks of its consumer.
+pub trait PimdirIndexIo:
+    Yields<PimdirIndexMetaRead>
+    + Yields<PimdirIndexReexpandRead>
+    + Yields<PimdirIndexMissingRead>
+    + Yields<PimdirIndexFeedRead>
+    + Yields<PimdirIndexHeldRead>
+    + Yields<PimdirIndexBodyRead>
+    + Yields<PimdirIndexSummaryRead>
+    + Yields<PimdirIndexMessageRead>
+    + Yields<PimdirIndexThreadRead>
+    + Yields<PimdirIndexGoneRead>
+    + Yields<PimdirIndexWrite>
+{
+}
+
+impl<V> PimdirIndexIo for V where
+    V: Yields<PimdirIndexMetaRead>
+        + Yields<PimdirIndexReexpandRead>
+        + Yields<PimdirIndexMissingRead>
+        + Yields<PimdirIndexFeedRead>
+        + Yields<PimdirIndexHeldRead>
+        + Yields<PimdirIndexBodyRead>
+        + Yields<PimdirIndexSummaryRead>
+        + Yields<PimdirIndexMessageRead>
+        + Yields<PimdirIndexThreadRead>
+        + Yields<PimdirIndexGoneRead>
+        + Yields<PimdirIndexWrite>
+{
 }
 
 /// What one run did and how far it reached.
@@ -1098,9 +1161,8 @@ pub enum PimdirIndexOp {
     SetFloatingZone(String),
 }
 
-/// What [`WantsIndexState`](PimdirIndexRefreshYield::WantsIndexState)
-/// reads: the index's `index_meta`, and the store's change cursor read in
-/// the same transaction.
+/// What a [`PimdirIndexMetaRead`] reads: the index's `index_meta`, and the
+/// store's change cursor read in the same transaction.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PimdirIndexMeta {
     /// The last stamp the index folded (`index_meta.store_change`).
@@ -1178,8 +1240,7 @@ pub struct PimdirIndexFeedRow {
     /// Its summary: carried by a live row holding no body, and by a file
     /// whatever it holds, which is indexed from its summary alone; any
     /// other row may leave it out, the run asking it by
-    /// [`WantsSummaries`](PimdirIndexRefreshYield::WantsSummaries) when it
-    /// needs it.
+    /// [`PimdirIndexSummaryRead`] when it needs it.
     pub summary: Option<PimdirIndexSummary>,
 }
 
@@ -1439,63 +1500,15 @@ pub struct PimdirIndexGonePlacement {
     pub hash: Option<PimdirHash>,
 }
 
-/// What a step of the run answers.
-type Step =
-    PimdirCoroutineState<PimdirIndexRefreshYield, Result<PimdirIndexRefreshOutput, PimdirArgError>>;
-
 /// The kind a message's collection holds.
 const MAIL: &str = "message/rfc822";
 
 /// The kind a calendar item's collection holds.
 const CALENDAR: &str = "text/calendar";
 
-/// What the coroutine is doing while it waits for the caller.
-enum State {
-    Start,
-    ReadingMeta,
-    ListingReexpand {
-        new: Horizon,
-    },
-    ReadingReexpandHeld {
-        new: Horizon,
-        keys: Vec<PimdirIndexKey>,
-    },
-    Expanding(Box<Reexpand>),
-    ReadingMissing,
-    ReadingFeed,
-    ReadingHeld(Box<Fold>),
-    ReadingBodies(Box<Fold>),
-    ReadingSummaries(Box<Fold>),
-    ReadingGone,
-    Relinking(Box<Relink>),
-    Writing(Box<(PimdirIndexRefreshYield, State)>),
-    Finishing,
-    Done,
-}
-
-/// What follows a folded page.
-#[derive(Clone, Copy, Debug)]
-enum After {
-    /// The rows whose body an earlier pass could not read.
-    Missing,
-    /// A page of the feed.
-    Feed,
-}
-
-/// A re-expansion under way: the items and the body each holds, and the
-/// occurrences derived so far by hash.
-struct Reexpand {
-    new: Horizon,
-    items: Vec<(PimdirIndexKey, Option<PimdirHash>)>,
-    queue: Vec<PimdirHash>,
-    asked: Vec<PimdirHash>,
-    derived: BTreeMap<PimdirHash, Expansion>,
-}
-
 /// A page being folded and what was read for it.
 struct Fold {
     rows: Vec<PimdirIndexFeedRow>,
-    after: After,
     held: BTreeMap<PimdirIndexKey, PimdirIndexPlacement>,
     indexed: BTreeSet<PimdirHash>,
     /// The bodies to extract, with the kind and key of the first row
@@ -1503,8 +1516,6 @@ struct Fold {
     extract: BTreeMap<PimdirHash, (String, PimdirIndexKey)>,
     /// The bodies a calendar row's occurrences are expanded from.
     expand: BTreeSet<PimdirHash>,
-    queue: Vec<PimdirHash>,
-    asked: Vec<PimdirHash>,
     extracted: BTreeMap<PimdirHash, Extracted>,
     /// The occurrences by hash, `None` for a body not read.
     derived: BTreeMap<PimdirHash, Option<Expansion>>,
@@ -1521,13 +1532,30 @@ enum Extracted {
 }
 
 impl Fold {
+    /// The page `rows`, over what the index holds of it.
+    fn new(rows: Vec<PimdirIndexFeedRow>, held: PimdirIndexHeld) -> Self {
+        Self {
+            rows,
+            held: held
+                .placements
+                .into_iter()
+                .map(|placement| (placement.key(), placement))
+                .collect(),
+            indexed: held.objects,
+            extract: BTreeMap::new(),
+            expand: BTreeSet::new(),
+            extracted: BTreeMap::new(),
+            derived: BTreeMap::new(),
+            summaries: BTreeMap::new(),
+        }
+    }
+
     /// The bodies the page reads: each one the index holds no object for,
     /// to extract, and each a calendar row holds that is not the one its
     /// placement was expanded from, or whatever it was expanded from when
     /// the row is one recorded missing, which may owe an expansion of the
     /// body the index holds (SEARCH §4).
-    fn plan(&mut self, put: &BTreeSet<PimdirHash>) {
-        let owing = matches!(self.after, After::Missing);
+    fn plan(&mut self, put: &BTreeSet<PimdirHash>, owing: bool) -> Vec<PimdirHash> {
         for row in self.rows.iter().filter(|row| row.is_live()) {
             let Some(hash) = row.indexable() else {
                 continue;
@@ -1545,21 +1573,22 @@ impl Fold {
         }
 
         let queue: BTreeSet<&PimdirHash> = self.extract.keys().chain(&self.expand).collect();
-        self.queue = queue.into_iter().cloned().collect();
+        queue.into_iter().cloned().collect()
     }
 
     /// Extracts and expands the bodies asked, a missing one recorded as
     /// such, the parent each message names kept in `heads`.
     fn read(
         &mut self,
+        asked: &[PimdirHash],
         bodies: &BTreeMap<PimdirHash, Vec<u8>>,
         horizon: &Horizon,
         zone: &str,
         heads: &mut Heads,
     ) {
-        for hash in mem::take(&mut self.asked) {
-            let body = bodies.get(&hash);
-            if let Some((kind, key)) = self.extract.get(&hash) {
+        for hash in asked {
+            let body = bodies.get(hash);
+            if let Some((kind, key)) = self.extract.get(hash) {
                 match body {
                     Some(body) => {
                         if kind == MAIL {
@@ -1580,9 +1609,9 @@ impl Fold {
                     None => debug!("blob {} is missing, recording it", hash.as_str()),
                 }
             }
-            if self.expand.contains(&hash) {
+            if self.expand.contains(hash) {
                 let derived = body.map(|body| horizon.occurrences(body, zone));
-                self.derived.insert(hash, derived);
+                self.derived.insert(hash.clone(), derived);
             }
         }
     }
@@ -1638,23 +1667,6 @@ impl Fold {
     }
 }
 
-/// A relink under way: the messages and the body heads read so far, and
-/// what was asked last, the prune done first.
-struct Relink {
-    nodes: BTreeMap<String, PimdirIndexMessage>,
-    heads: Heads,
-    messages: Vec<String>,
-    bodies: Vec<PimdirHash>,
-    /// Whether the threads touched messages left are pruned.
-    pruned: bool,
-    /// The threads pruned, each dropped once the relink is written and
-    /// no row points to it any more (SEARCH §9).
-    threads: BTreeSet<String>,
-    /// The message ids left in the pruned threads, re-keyed with the
-    /// touched ones.
-    seeds: BTreeSet<String>,
-}
-
 /// An item's text read from its summary and address rows (SEARCH §6).
 fn summary_extract(summary: Option<&PimdirIndexSummary>) -> PimdirExtract {
     match summary {
@@ -1665,12 +1677,27 @@ fn summary_extract(summary: Option<&PimdirIndexSummary>) -> PimdirExtract {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+
     use alloc::vec;
 
-    use crate::{
-        coroutine::{PimdirArgError, PimdirCoroutineState},
-        search::refresh::*,
+    use io_free::{
+        buffer::ReadBufferNone,
+        pump::{Pump, PumpState},
     };
+
+    use crate::search::refresh::*;
+
+    /// A refresh runs on a thread other than the one building it.
+    #[test]
+    fn a_refresh_is_send() {
+        fn sent<T: Send>(_: T) {}
+        let io = Io::<PimdirIndexSeam>::new();
+        sent(pimdir_index_refresh(
+            io,
+            PimdirIndexRefreshParams::new(0, 1),
+        ));
+    }
 
     /// A first run over an empty store: the horizon and the zones recorded,
     /// the placements recorded missing folded before the feed is read, the
@@ -1678,82 +1705,55 @@ mod tests {
     #[test]
     fn an_empty_feed_records_the_horizon_then_the_cursor() {
         crate::testlog::init();
-        let mut run = PimdirIndexRefresh::new(1_790_000_000, 8);
-        let mut answers = vec![
-            PimdirIndexRefreshArg::IndexState(PimdirIndexMeta {
-                head: 3,
-                ..Default::default()
-            }),
-            PimdirIndexRefreshArg::Written,
-            PimdirIndexRefreshArg::Feed(Vec::new()),
-            PimdirIndexRefreshArg::Feed(Vec::new()),
-        ]
-        .into_iter();
+        let params = PimdirIndexRefreshParams::new(1_790_000_000, 8);
+        let run = pin!(pimdir_index_refresh(Io::<PimdirIndexSeam>::new(), params));
+        let mut pump = Pump::<PimdirIndexSeam, _, _>::new(run, ReadBufferNone::default());
 
-        let mut wants = Vec::new();
-        let mut arg = None;
-        let ops = loop {
-            match run.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(PimdirIndexRefreshYield::Writes(ops))
-                    if ops
-                        .iter()
-                        .any(|op| matches!(op, PimdirIndexOp::SetCursor { .. })) =>
-                {
-                    break ops;
+        let mut asked = Vec::new();
+        let mut writes = Vec::new();
+        let output = loop {
+            let (request, answer) = match pump.resume() {
+                PumpState::Complete(output) => break output,
+                PumpState::Yielded { request, answer } => (request, answer),
+            };
+            answer.reply(match request {
+                PimdirIndexYield::Meta(()) => {
+                    asked.push("meta");
+                    PimdirIndexOutput::Meta(PimdirIndexMeta {
+                        head: 3,
+                        ..Default::default()
+                    })
                 }
-                PimdirCoroutineState::Yielded(want) => wants.push(want),
-                state => panic!("expected a yield, got {state:?}"),
-            }
-            arg = answers.next();
+                PimdirIndexYield::Missing(()) => {
+                    asked.push("missing");
+                    PimdirIndexOutput::Missing(Vec::new())
+                }
+                PimdirIndexYield::Feed(params) => {
+                    asked.push("feed");
+                    assert_eq!(params, PimdirIndexFeedParams { since: 0, limit: 8 });
+                    PimdirIndexOutput::Feed(Vec::new())
+                }
+                PimdirIndexYield::Write(ops) => {
+                    asked.push("write");
+                    writes.push(ops);
+                    PimdirIndexOutput::Write(())
+                }
+                _ => panic!("an empty feed reads nothing else, after {asked:?}"),
+            });
         };
 
-        assert!(matches!(wants[0], PimdirIndexRefreshYield::WantsIndexState));
-        let PimdirIndexRefreshYield::Writes(recorded) = &wants[1] else {
-            panic!("the horizon is written first: {:?}", wants[1]);
-        };
+        assert_eq!(asked, ["meta", "write", "missing", "feed", "write"]);
+        let recorded = &writes[0];
         assert!(matches!(recorded[0], PimdirIndexOp::SetHorizon(_)));
         assert!(matches!(recorded[2], PimdirIndexOp::SetFloatingZone(ref zone) if zone == "UTC"));
-        assert_eq!(wants[2], PimdirIndexRefreshYield::WantsMissing);
         assert_eq!(
-            wants[3],
-            PimdirIndexRefreshYield::WantsFeed { since: 0, limit: 8 }
-        );
-        assert_eq!(
-            ops,
-            [PimdirIndexOp::SetCursor {
+            writes[1],
+            vec![PimdirIndexOp::SetCursor {
                 store_change: 3,
                 store_purges: 0,
             }]
         );
-
-        match run.resume(Some(PimdirIndexRefreshArg::Written)) {
-            PimdirCoroutineState::Complete(Ok(output)) => {
-                assert!(output.exhausted);
-                assert_eq!(output.cursor, 3);
-            }
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    /// A caller resuming a finished run, or answering the wrong yield, is
-    /// told, never handed a success.
-    #[test]
-    fn a_broken_contract_is_refused() {
-        let mut run = PimdirIndexRefresh::new(0, 1);
-        match run.resume(Some(PimdirIndexRefreshArg::Written)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => (),
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-        match run.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => (),
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-
-        let mut run = PimdirIndexRefresh::new(0, 1);
-        let _ = run.resume(None);
-        match run.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)) => (),
-            state => panic!("expected MissingArg, got {state:?}"),
-        }
+        assert!(output.exhausted);
+        assert_eq!(output.cursor, 3);
     }
 }

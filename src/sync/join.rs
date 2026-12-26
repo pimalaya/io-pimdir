@@ -39,7 +39,7 @@ pub(super) enum Narrowing {
 
 /// The merge in progress: the page and how far the join walked.
 ///
-/// Held across yields, because the merge is bounded like the pushes are:
+/// Held across requests, because the merge is bounded like the pushes are:
 /// it stops at a full write batch and picks up where it left off.
 pub(super) struct Merge {
     pub(super) join: Join,

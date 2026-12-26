@@ -5,25 +5,33 @@
 
 #![allow(dead_code)]
 
-use std::{convert::Infallible, fs};
+use std::{convert::Infallible, fs, pin::pin};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::{PimdirChange, PimdirChangeKind, PimdirDropReason, PimdirWriteOp},
     client::blobs::PimdirBlobs,
     collection::PimdirCollectionId,
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirWritten, PimdirYield},
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+        PimdirStoreOutput, PimdirStoreYield, PimdirWritten,
+    },
     mutate::PimdirMutation,
     object::{PimdirHash, PimdirObject},
     placement::{
         PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement, PimdirStatus,
     },
-    rekey::{PimdirRekey, PimdirRekeyReport},
+    rekey::{PimdirRekeyReport, pimdir_rekey},
     remote::{
         PimdirEnumerate, PimdirEnumerated, PimdirFetchedBody, PimdirFetchedItem, PimdirPushResult,
         PimdirRemote, PimdirRemoteItem, PimdirRemoteMeta, PimdirTier,
     },
     summary::{PimdirSummary, mail::PimdirMailSummary},
-    sync::{PimdirSyncEvent, PimdirSyncOptions, PimdirSyncReport},
+    sync::{PimdirSyncEvent, PimdirSyncOptions, PimdirSyncReport, pimdir_sync},
 };
 
 use crate::common::{Client, MemRemote, hash, summary_of};
@@ -194,68 +202,82 @@ impl<T> Recorded<T> {
     }
 }
 
-fn run<T, E: std::fmt::Debug>(
+fn run<T, E, Fut>(
     client: &mut Client<Scripted>,
-    mut coroutine: impl PimdirCoroutine<Yield = PimdirYield, Return = Result<T, E>>,
-) -> Recorded<T> {
+    engine: impl FnOnce(Io<PimdirEngine>) -> Fut,
+) -> Recorded<T>
+where
+    E: std::fmt::Debug,
+    Fut: Future<Output = Result<T, E>>,
+{
     let mut ops = Vec::new();
     let mut written = Vec::new();
-    let mut arg = None;
+    let engine = pin!(engine(Io::new()));
+    let mut pump = Pump::<PimdirEngine, _, _>::new(engine, ReadBufferNone::default());
     loop {
-        let yielded = match coroutine.resume(arg.take()) {
-            PimdirCoroutineState::Complete(out) => {
+        let (request, answer) = match pump.resume() {
+            PumpState::Complete(out) => {
                 return Recorded {
                     out: out.expect("the run completes"),
                     ops,
                     written,
                 };
             }
-            PimdirCoroutineState::Yielded(yielded) => yielded,
+            PumpState::Yielded { request, answer } => (request, answer),
         };
-        if let PimdirYield::WantsWrite(batch) = &yielded {
-            ops.extend(batch.iter().cloned());
-        }
-        arg = Some(
-            match client.store.service(yielded).expect("the store serves") {
-                Ok(PimdirArg::Written(answer)) => {
-                    written.push(answer.clone());
-                    PimdirArg::Written(answer)
+        answer.reply(match request {
+            PimdirEngineYield::Store(request) => {
+                if let PimdirStoreYield::Write(batch) = &request {
+                    ops.extend(batch.iter().cloned());
                 }
-                Ok(arg) => arg,
-                Err(PimdirYield::WantsEnumerate {
-                    collection,
-                    request,
-                }) => PimdirArg::Enumerate(client.remote.enumerate(&collection, request).unwrap()),
-                Err(PimdirYield::WantsFetch {
-                    collection,
-                    handles,
-                    tier,
-                }) => PimdirArg::Fetch(client.remote.fetch(&collection, handles, tier).unwrap()),
-                Err(PimdirYield::WantsPush {
-                    collection,
-                    changes,
-                }) => PimdirArg::Push(client.remote.push(&collection, changes).unwrap()),
-                Err(other) => panic!("unexpected yield {other:?}"),
-            },
-        );
+                let output = client.store.serve(request).expect("the store serves");
+                if let PimdirStoreOutput::Write(recorded) = &output {
+                    written.push(recorded.clone());
+                }
+                PimdirEngineOutput::Store(output)
+            }
+            PimdirEngineYield::Remote(request) => PimdirEngineOutput::Remote(match request {
+                PimdirRemoteYield::Enumerate(params) => PimdirRemoteOutput::Enumerate(
+                    client
+                        .remote
+                        .enumerate(&params.collection, params.request)
+                        .unwrap(),
+                ),
+                PimdirRemoteYield::Fetch(params) => PimdirRemoteOutput::Fetch(
+                    client
+                        .remote
+                        .fetch(&params.collection, params.handles, params.tier)
+                        .unwrap(),
+                ),
+                PimdirRemoteYield::Push(params) => PimdirRemoteOutput::Push(
+                    client
+                        .remote
+                        .push(&params.collection, params.changes)
+                        .unwrap(),
+                ),
+            }),
+        });
     }
 }
 
 fn rekey(client: &mut Client<Scripted>, collection: &str) -> Recorded<PimdirRekeyReport> {
-    run(client, PimdirRekey::new(collection))
+    run(client, |io| pimdir_rekey(io, collection.into(), false))
 }
 
 fn sync_recorded(client: &mut Client<Scripted>, collection: &str) -> Recorded<PimdirSyncReport> {
-    let coroutine = client
+    let mut params = client
         .store
         .prepare_sync(
             collection,
             PimdirSyncOptions::default(),
             client.remote.scope_bound(),
         )
-        .unwrap()
-        .heads(client.remote.heads());
-    run(client, coroutine)
+        .unwrap();
+    params.heads = client.remote.heads();
+    run(client, |io| async move {
+        let mut report = PimdirSyncReport::default();
+        pimdir_sync(io, params, &mut report).await.map(|()| report)
+    })
 }
 
 fn sync(client: &mut Client<Scripted>, collection: &str) -> PimdirSyncReport {

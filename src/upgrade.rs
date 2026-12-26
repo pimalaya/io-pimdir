@@ -17,20 +17,22 @@
 //! A hint a pending create of the same source holds is that create
 //! arriving, relocated or appended by another client, and lands it.
 
-use core::mem;
-
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
     vec::Vec,
 };
 
+use io_free::io::Io;
 use log::{debug, trace};
 
 use crate::{
     change::{PimdirDropReason, PimdirWriteOp},
     collection::PimdirCollectionId,
-    coroutine::*,
+    coroutine::{
+        PimdirRemoteIo, PimdirStoreIo, batch_write, body_verify, collection_load, item_fetch,
+        object_lookup,
+    },
     load::PimdirLoadSelection,
     object::{PimdirHash, PimdirHeldObject},
     placement::{
@@ -88,8 +90,129 @@ impl From<&PimdirSyncOptions> for PimdirUpgradeOptions {
     }
 }
 
-/// I/O-free UPGRADE coroutine.
-pub struct PimdirUpgrade {
+/// What an upgrade runs on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirUpgradeParams {
+    /// The collection upgraded.
+    pub collection: PimdirCollectionId,
+    /// The handles raised.
+    pub handles: Vec<PimdirHandle>,
+    /// The tier they are raised to.
+    pub tier: PimdirTier,
+    /// The source's policy (SYNC §6), which settles a divergence whose
+    /// body the upgrade fetches; `Manual` by default.
+    pub options: PimdirUpgradeOptions,
+}
+
+impl PimdirUpgradeParams {
+    /// The params raising `handles` in `collection` to `tier`.
+    pub fn new(
+        collection: impl Into<PimdirCollectionId>,
+        handles: Vec<PimdirHandle>,
+        tier: PimdirTier,
+    ) -> Self {
+        Self {
+            collection: collection.into(),
+            handles,
+            tier,
+            options: PimdirUpgradeOptions::default(),
+        }
+    }
+}
+
+/// Raises placements of one collection to a tier (SYNC §6).
+///
+/// It asks the store for the placements, then for the bodies they hold
+/// that a full upgrade would trust unread, then for the bodies it may
+/// link; the remote for what is left; the store for the holders of the
+/// keys the fetch named, and for the one write. A run with nothing to
+/// raise writes nothing; one that fetched writes, be it an empty batch.
+pub async fn pimdir_upgrade<V: PimdirStoreIo + PimdirRemoteIo>(
+    io: Io<V>,
+    params: PimdirUpgradeParams,
+) -> PimdirUpgradeReport {
+    debug!(
+        "upgrade {} handles in {} to {:?}",
+        params.handles.len(),
+        params.collection.as_str(),
+        params.tier,
+    );
+    let mut run = UpgradeRun::new(params);
+
+    debug!("load target items from storage");
+    let selection = PimdirLoadSelection::Handles(run.handles.clone());
+    let loaded = collection_load(io, &run.collection, selection).await;
+    run.placements = loaded
+        .placements
+        .into_iter()
+        .map(|p| (p.handle.clone(), p))
+        .collect();
+
+    run.missing = run.held_bodies();
+    if !run.missing.is_empty() {
+        debug!("verify {} held bodies", run.missing.len());
+        let sound = body_verify(io, run.missing.iter().cloned().collect()).await;
+        run.missing.retain(|hash| !sound.contains(hash));
+        if !run.missing.is_empty() {
+            debug!("fetch {} held bodies again", run.missing.len());
+            trace!("missing bodies: {:?}", run.missing);
+        }
+    }
+
+    let mut pending = run.pending_handles();
+    if pending.is_empty() {
+        debug!("nothing to upgrade");
+        return run.report;
+    }
+
+    let links = run.linkable(&pending);
+    if !links.is_empty() {
+        debug!("look up {} link ids in object store", links.len());
+        trace!("link ids: {links:?}");
+        let known = object_lookup(io, links).await;
+        pending = run.link(pending, &known);
+        debug!("linked {} bodies from store", run.report.deduped);
+    }
+
+    if !pending.is_empty() {
+        debug!("fetch {} items at {:?} tier", pending.len(), run.tier);
+        let items = item_fetch(io, &run.collection, pending, run.tier).await;
+        trace!("fetched {} items", items.len());
+
+        let fresh = run.fresh(&items);
+        if !fresh.is_empty() {
+            debug!(
+                "check {} fresh link ids against the collection",
+                fresh.len()
+            );
+            let selection = PimdirLoadSelection::Links(fresh);
+            let loaded = collection_load(io, &run.collection, selection).await;
+            for placement in loaded.placements {
+                run.placements
+                    .entry(placement.handle.clone())
+                    .or_insert(placement);
+            }
+        }
+        run.take_fetched(items);
+    }
+
+    debug!("write {} storage ops", run.ops.len());
+    let written = batch_write(io, run.ops).await;
+    let mut report = run.report;
+    for (handle, link_id) in written.overruled {
+        report
+            .events
+            .push(PimdirSyncEvent::Overruled { handle, link_id });
+    }
+    debug!(
+        "upgraded {} items ({} fetched, {} linked from store)",
+        report.upgraded, report.fetched, report.deduped,
+    );
+    report
+}
+
+/// The state of one upgrade.
+struct UpgradeRun {
     collection: PimdirCollectionId,
     handles: Vec<PimdirHandle>,
     tier: PimdirTier,
@@ -98,46 +221,22 @@ pub struct PimdirUpgrade {
     /// The bodies requested placements hold that the storage found
     /// missing or failing their name (STORAGE §7): fetched again.
     missing: BTreeSet<PimdirHash>,
-    /// Fetched items held between the fetch and the identity check.
-    fetched: Vec<PimdirFetchedItem>,
     ops: Vec<PimdirWriteOp>,
     report: PimdirUpgradeReport,
-    state: State,
 }
 
-impl PimdirUpgrade {
-    /// Creates a coroutine raising `handles` in `collection` to `tier`.
-    pub fn new(
-        collection: impl Into<PimdirCollectionId>,
-        handles: Vec<PimdirHandle>,
-        tier: PimdirTier,
-    ) -> Self {
-        let collection = collection.into();
-        debug!(
-            "upgrade {} handles in {} to {tier:?}",
-            handles.len(),
-            collection.as_str(),
-        );
-
+impl UpgradeRun {
+    fn new(params: PimdirUpgradeParams) -> Self {
         Self {
-            collection,
-            handles,
-            tier,
-            opts: PimdirUpgradeOptions::default(),
+            collection: params.collection,
+            handles: params.handles,
+            tier: params.tier,
+            opts: params.options,
             placements: BTreeMap::new(),
             missing: BTreeSet::new(),
-            fetched: Vec::new(),
             ops: Vec::new(),
             report: PimdirUpgradeReport::default(),
-            state: State::Start,
         }
-    }
-
-    /// Tells the coroutine the source's policy (SYNC §6), which settles a
-    /// divergence whose body it fetches; `Manual` by default.
-    pub fn options(mut self, opts: PimdirUpgradeOptions) -> Self {
-        self.opts = opts;
-        self
     }
 
     /// Requested handles that still need work for the target tier.
@@ -180,25 +279,106 @@ impl PimdirUpgrade {
             .collect()
     }
 
-    /// Applies the fetched items and yields the write batch.
+    /// The link ids a full upgrade of `pending` looks up in the object
+    /// store before it fetches, none at `Meta`.
+    fn linkable(&self, pending: &[PimdirHandle]) -> Vec<PimdirLinkId> {
+        if self.tier != PimdirTier::Full {
+            return Vec::new();
+        }
+
+        pending
+            .iter()
+            .filter_map(|h| self.placements.get(h))
+            .filter(|p| !p.is_mutable() && !is_conflicted(p))
+            .filter_map(|p| p.link_id.clone())
+            .collect()
+    }
+
+    /// Links the bodies the store already holds, answering the handles
+    /// left to fetch.
+    ///
+    /// Linked only from a row that agrees with the summary the source
+    /// served (SYNC §6): a message reusing a `Message-ID` another mailbox
+    /// holds is another body, whatever its size, a size being a witness
+    /// and no identity. A body found missing is no body to link. The base
+    /// moves with the body, or the link reads as a local edit on every
+    /// sync.
+    fn link(
+        &mut self,
+        pending: Vec<PimdirHandle>,
+        known: &BTreeMap<PimdirLinkId, Vec<PimdirHeldObject>>,
+    ) -> Vec<PimdirHandle> {
+        let mut unlinked = Vec::new();
+
+        for handle in pending {
+            let Some(placement) = self.placements.get(&handle) else {
+                continue;
+            };
+            let crowded = self.crowded(placement);
+            let hit = placement
+                .link_id
+                .as_ref()
+                .filter(|_| !placement.is_mutable() && !is_conflicted(placement))
+                .and_then(|link| known.get(link))
+                .into_iter()
+                .flatten()
+                .filter(|held| agrees(placement, held))
+                .filter(|held| !crowded || same_content(placement, held))
+                .find(|held| !self.missing.contains(&held.object.hash))
+                .map(|held| held.object.hash.clone());
+
+            let Some(hash) = hit else {
+                unlinked.push(handle);
+                continue;
+            };
+            let mut patched = placement.clone();
+            if let Some(base) = &mut patched.base {
+                base.object = Some(hash.clone());
+            }
+            patched.object = Some(hash);
+            patched.level = PimdirLevel::Full;
+            self.ops.push(PimdirWriteOp::UpsertPlacement(patched));
+            self.report.upgraded += 1;
+            self.report.deduped += 1;
+        }
+
+        unlinked
+    }
+
+    /// The keys the fetched `items` may take that the whole collection is
+    /// asked about, else hydrating only the second copy would link it.
+    ///
+    /// The minted key rides along, a source may spell its own like one,
+    /// and the hint's holders include a pending create to land.
+    fn fresh(&self, items: &[PimdirFetchedItem]) -> Vec<PimdirLinkId> {
+        items
+            .iter()
+            .filter(|item| {
+                self.placements
+                    .get(&item.handle)
+                    .is_some_and(|p| p.link_id.is_none())
+            })
+            .flat_map(|item| [item.link_id.clone(), item.link_id.minted(&item.handle)])
+            .collect()
+    }
+
+    /// Applies the fetched items to the write batch.
+    ///
+    /// They claim their keys in handle order, so a store rebuilt from
+    /// scratch mints the same ones whatever order the fetch reported in,
+    /// and the claims extend as the batch resolves, both copies of a
+    /// duplicate commonly arriving unlinked in one.
     ///
     /// A body fetched under a local edit lands as the base or as the
     /// diverging body, the edit staying the item's (SYNC §6), so the
     /// summary and sort key the edit states stay with it.
-    fn write_fetched(
-        &mut self,
-    ) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        // NOTE: extended as the batch resolves, since both copies of a
-        // duplicate commonly arrive unlinked in one batch.
+    fn take_fetched(&mut self, mut fetched: Vec<PimdirFetchedItem>) {
         let mut claimed: BTreeMap<PimdirLinkId, PimdirHandle> = self
             .placements
             .values()
             .filter_map(|p| Some((p.link_id.clone()?, p.handle.clone())))
             .collect();
 
-        // NOTE: claimed in handle order, so a store rebuilt from scratch
-        // mints the same keys whatever order the fetch reported in.
-        let mut fetched = mem::take(&mut self.fetched);
         fetched.sort_by(|a, b| a.handle.cmp(&b.handle));
 
         for item in fetched {
@@ -390,57 +570,6 @@ impl PimdirUpgrade {
 
             self.ops.push(PimdirWriteOp::UpsertPlacement(patched));
             self.report.upgraded += 1;
-        }
-
-        debug!("write {} storage ops", self.ops.len());
-        self.state = State::Writing;
-        let ops = mem::take(&mut self.ops);
-        PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops))
-    }
-
-    /// Raises the pending handles: a fetch at `Meta`, a lookup of the
-    /// link ids in the object store first at `Full`, nothing left done.
-    fn raise(&mut self) -> PimdirCoroutineState<PimdirYield, <Self as PimdirCoroutine>::Return> {
-        let pending = self.pending_handles();
-        if pending.is_empty() {
-            debug!("nothing to upgrade");
-            self.state = State::Done;
-            return PimdirCoroutineState::Complete(Ok(mem::take(&mut self.report)));
-        }
-
-        match self.tier {
-            PimdirTier::Meta => {
-                debug!("fetch {} items at meta tier", pending.len());
-                self.state = State::Fetching;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsFetch {
-                    collection: self.collection.clone(),
-                    handles: pending,
-                    tier: PimdirTier::Meta,
-                })
-            }
-            PimdirTier::Full => {
-                let links: Vec<_> = pending
-                    .iter()
-                    .filter_map(|h| self.placements.get(h))
-                    .filter(|p| !p.is_mutable() && !is_conflicted(p))
-                    .filter_map(|p| p.link_id.clone())
-                    .collect();
-
-                if links.is_empty() {
-                    debug!("fetch {} items at full tier", pending.len());
-                    self.state = State::Fetching;
-                    return PimdirCoroutineState::Yielded(PimdirYield::WantsFetch {
-                        collection: self.collection.clone(),
-                        handles: pending,
-                        tier: PimdirTier::Full,
-                    });
-                }
-
-                debug!("look up {} link ids in object store", links.len());
-                trace!("link ids: {links:?}");
-                self.state = State::LookingUp;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLookupObject(links))
-            }
         }
     }
 
@@ -667,184 +796,6 @@ impl PimdirUpgrade {
     }
 }
 
-impl PimdirCoroutine for PimdirUpgrade {
-    type Yield = PimdirYield;
-    type Return = Result<PimdirUpgradeReport, PimdirArgError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<PimdirArg>,
-    ) -> PimdirCoroutineState<Self::Yield, Self::Return> {
-        match (&self.state, arg) {
-            (State::Start, None) => {
-                debug!("load target items from storage");
-                self.state = State::Loading;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                    collection: self.collection.clone(),
-                    selection: PimdirLoadSelection::Handles(self.handles.clone()),
-                })
-            }
-
-            (State::Loading, Some(PimdirArg::Load(loaded))) => {
-                self.placements = loaded
-                    .placements
-                    .into_iter()
-                    .map(|p| (p.handle.clone(), p))
-                    .collect();
-
-                // NOTE: a body a placement holds is only a name until read
-                // (STORAGE §7): the ones a full upgrade would trust are
-                // verified first, and those missing or failing their name
-                // are fetched again.
-                self.missing = self.held_bodies();
-                if !self.missing.is_empty() {
-                    debug!("verify {} held bodies", self.missing.len());
-                    self.state = State::Verifying;
-                    let hashes = self.missing.iter().cloned().collect();
-                    return PimdirCoroutineState::Yielded(PimdirYield::WantsVerify(hashes));
-                }
-                self.raise()
-            }
-
-            (State::Verifying, Some(PimdirArg::Verified(sound))) => {
-                self.missing.retain(|hash| !sound.contains(hash));
-                if !self.missing.is_empty() {
-                    debug!("fetch {} held bodies again", self.missing.len());
-                    trace!("missing bodies: {:?}", self.missing);
-                }
-                self.raise()
-            }
-
-            (State::LookingUp, Some(PimdirArg::LookupObject(known))) => {
-                let mut to_fetch = Vec::new();
-
-                for handle in self.pending_handles() {
-                    let Some(placement) = self.placements.get(&handle) else {
-                        continue;
-                    };
-                    // NOTE: linked only from a row that agrees with the
-                    // summary the source served (SYNC §6): a message
-                    // reusing a Message-ID another mailbox holds is
-                    // another body, whatever its size, a size being a
-                    // witness and no identity. A body found missing is no
-                    // body to link.
-                    let crowded = self.crowded(placement);
-                    let hit = placement
-                        .link_id
-                        .as_ref()
-                        .filter(|_| !placement.is_mutable() && !is_conflicted(placement))
-                        .and_then(|link| known.get(link))
-                        .into_iter()
-                        .flatten()
-                        .filter(|held| agrees(placement, held))
-                        .filter(|held| !crowded || same_content(placement, held))
-                        .find(|held| !self.missing.contains(&held.object.hash))
-                        .map(|held| held.object.hash.clone());
-
-                    match hit {
-                        Some(hash) => {
-                            let mut patched = placement.clone();
-                            // NOTE: the base moves with the body, or the
-                            // link reads as a local edit on every sync.
-                            if let Some(base) = &mut patched.base {
-                                base.object = Some(hash.clone());
-                            }
-                            patched.object = Some(hash);
-                            patched.level = PimdirLevel::Full;
-                            self.ops.push(PimdirWriteOp::UpsertPlacement(patched));
-                            self.report.upgraded += 1;
-                            self.report.deduped += 1;
-                        }
-                        None => to_fetch.push(handle),
-                    }
-                }
-
-                if to_fetch.is_empty() {
-                    debug!("linked {} bodies from store, no fetch", self.report.deduped);
-                    self.state = State::Writing;
-                    let ops = mem::take(&mut self.ops);
-                    return PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops));
-                }
-
-                debug!(
-                    "fetch {} bodies, {} linked from store",
-                    to_fetch.len(),
-                    self.report.deduped,
-                );
-                self.state = State::Fetching;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsFetch {
-                    collection: self.collection.clone(),
-                    handles: to_fetch,
-                    tier: PimdirTier::Full,
-                })
-            }
-
-            (State::Fetching, Some(PimdirArg::Fetch(items))) => {
-                trace!("fetched {} items", items.len());
-
-                // NOTE: checked against the whole collection, not the batch,
-                // else hydrating only the second copy would link it. The
-                // minted key rides along, a source may spell its own like one,
-                // and the hint's holders include a pending create to land.
-                let fresh: Vec<PimdirLinkId> = items
-                    .iter()
-                    .filter(|item| {
-                        self.placements
-                            .get(&item.handle)
-                            .is_some_and(|p| p.link_id.is_none())
-                    })
-                    .flat_map(|item| [item.link_id.clone(), item.link_id.minted(&item.handle)])
-                    .collect();
-
-                self.fetched = items;
-                if fresh.is_empty() {
-                    return self.write_fetched();
-                }
-
-                debug!(
-                    "check {} fresh link ids against the collection",
-                    fresh.len()
-                );
-                self.state = State::CheckingLinks;
-                PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
-                    collection: self.collection.clone(),
-                    selection: PimdirLoadSelection::Links(fresh),
-                })
-            }
-
-            (State::CheckingLinks, Some(PimdirArg::Load(loaded))) => {
-                for placement in loaded.placements {
-                    self.placements
-                        .entry(placement.handle.clone())
-                        .or_insert(placement);
-                }
-                self.write_fetched()
-            }
-
-            (State::Writing, Some(arg @ (PimdirArg::Write | PimdirArg::Written(_)))) => {
-                if let PimdirArg::Written(written) = arg {
-                    for (handle, link_id) in written.overruled {
-                        self.report
-                            .events
-                            .push(PimdirSyncEvent::Overruled { handle, link_id });
-                    }
-                }
-                debug!(
-                    "upgraded {} items ({} fetched, {} linked from store)",
-                    self.report.upgraded, self.report.fetched, self.report.deduped,
-                );
-                self.state = State::Done;
-                PimdirCoroutineState::Complete(Ok(mem::take(&mut self.report)))
-            }
-
-            (State::Done, _) | (_, Some(_)) => {
-                PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg))
-            }
-            (_, None) => PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)),
-        }
-    }
-}
-
 /// Whether the placement holds the local side of a divergence.
 ///
 /// A fetch of it answers what the remote holds instead, so it is fetched
@@ -893,18 +844,6 @@ fn same_content(placement: &PimdirPlacement, held: &PimdirHeldObject) -> bool {
         .is_some_and(|stated| held.server_object_id.as_ref() == Some(stated))
 }
 
-/// What the coroutine is doing while it waits for the caller.
-enum State {
-    Start,
-    Loading,
-    Verifying,
-    LookingUp,
-    Fetching,
-    CheckingLinks,
-    Writing,
-    Done,
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeMap, string::String, vec};
@@ -914,8 +853,16 @@ mod tests {
         object::{PimdirHash, PimdirObject},
         placement::{PimdirBase, PimdirFlags, PimdirLinkId, PimdirOrigin, PimdirStatus},
         remote::{PimdirFetchedBody, PimdirFetchedItem},
+        stepped::{Answer, Ask, Step, Stepped},
         upgrade::*,
     };
+
+    type Upgrade = Stepped<'static, PimdirUpgradeReport>;
+
+    fn stepped(collection: &str, handles: Vec<PimdirHandle>, tier: PimdirTier) -> Upgrade {
+        let params = PimdirUpgradeParams::new(collection, handles, tier);
+        Stepped::new(|io| pimdir_upgrade(io, params))
+    }
 
     /// The placement an `UpsertPlacement` op writes for `handle`, if any.
     fn upserted<'a>(ops: &'a [PimdirWriteOp], handle: &str) -> Option<&'a PimdirPlacement> {
@@ -967,21 +914,21 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("2")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("2")], PimdirTier::Full);
         let _ = up.resume(None);
 
-        let links = match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLookupObject(links)) => links,
-            state => panic!("expected WantsLookupObject, got {state:?}"),
+        let links = match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Lookup(links)) => links,
+            state => panic!("expected a lookup, got {state:?}"),
         };
         assert_eq!(links, vec![PimdirLinkId::from("msg-a")]);
 
         let mut known = BTreeMap::new();
         known.insert(PimdirLinkId::from("msg-a"), held("h-a"));
 
-        let ops = match up.resume(Some(PimdirArg::LookupObject(known))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite (no fetch), got {state:?}"),
+        let ops = match up.resume(Some(Answer::Lookup(known))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write (no fetch), got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(p) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -989,8 +936,8 @@ mod tests {
         assert_eq!(p.level, PimdirLevel::Full);
         assert_eq!(p.object, Some(PimdirHash::from("h-a")));
 
-        let report = match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match up.resume(Some(Answer::Write)) {
+            Step::Done(report) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         assert_eq!(report.deduped, 1);
@@ -1004,16 +951,16 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
+        let _ = up.resume(Some(Answer::Load(loaded)));
 
-        let handles = match up.resume(Some(PimdirArg::LookupObject(BTreeMap::new()))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, tier, .. }) => {
+        let handles = match up.resume(Some(Answer::Lookup(BTreeMap::new()))) {
+            Step::Ask(Ask::Fetch { handles, tier, .. }) => {
                 assert_eq!(tier, PimdirTier::Full);
                 handles
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         };
         assert_eq!(handles, vec![PimdirHandle::from("1")]);
 
@@ -1028,14 +975,14 @@ mod tests {
             }),
             revision: None,
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         assert!(matches!(ops[0], PimdirWriteOp::StoreObject { .. }));
 
-        let report = match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match up.resume(Some(Answer::Write)) {
+            Step::Done(report) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         assert_eq!(report.fetched, 1);
@@ -1052,14 +999,14 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new(
+        let mut up = stepped(
             "inbox",
             vec![PimdirHandle::from("1"), PimdirHandle::from("2")],
             PimdirTier::Full,
         );
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-        let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        let _ = up.resume(Some(Answer::Load(loaded)));
+        let _ = up.resume(Some(Answer::Lookup(BTreeMap::new())));
 
         let items = vec![
             PimdirFetchedItem {
@@ -1085,9 +1032,9 @@ mod tests {
                 revision: None,
             },
         ];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let object_for = |handle: &str| {
@@ -1109,10 +1056,10 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-        let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        let _ = up.resume(Some(Answer::Load(loaded)));
+        let _ = up.resume(Some(Answer::Lookup(BTreeMap::new())));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1125,9 +1072,9 @@ mod tests {
             }),
             revision: None,
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let placement = ops
             .iter()
@@ -1151,10 +1098,9 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-        let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        let _ = up.resume(Some(Answer::Load(loaded)));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1164,8 +1110,8 @@ mod tests {
             body: None,
             revision: None,
         }];
-        match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
+        match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Load {
                 selection: PimdirLoadSelection::Links(links),
                 ..
             }) => assert_eq!(
@@ -1175,11 +1121,11 @@ mod tests {
                     PimdirLinkId::from("dup:mid:resolved#1"),
                 ],
             ),
-            state => panic!("expected WantsLoad, got {state:?}"),
+            state => panic!("expected a load, got {state:?}"),
         }
-        let ops = match up.resume(Some(PimdirArg::Load(PimdirLoaded::default()))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Load(PimdirLoaded::default()))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let placement = ops
             .iter()
@@ -1218,9 +1164,9 @@ mod tests {
     ) -> Vec<PimdirWriteOp> {
         crate::testlog::init();
         let requested = handles.iter().copied().map(PimdirHandle::from).collect();
-        let mut up = PimdirUpgrade::new("inbox", requested, PimdirTier::Meta);
+        let mut up = stepped("inbox", requested, PimdirTier::Meta);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = up.resume(Some(Answer::Load(PimdirLoaded {
             placements: loaded,
             checkpoint: None,
             ..Default::default()
@@ -1238,24 +1184,24 @@ mod tests {
             })
             .collect();
 
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => Some(ops),
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => Some(ops),
+            Step::Ask(Ask::Load {
                 selection: PimdirLoadSelection::Links(_),
                 ..
             }) => None,
-            state => panic!("expected WantsWrite or a link check, got {state:?}"),
+            state => panic!("expected a write or a link check, got {state:?}"),
         };
 
         match ops {
             Some(ops) => ops,
-            None => match up.resume(Some(PimdirArg::Load(PimdirLoaded {
+            None => match up.resume(Some(Answer::Load(PimdirLoaded {
                 placements: stored,
                 checkpoint: None,
                 ..Default::default()
             }))) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-                state => panic!("expected WantsWrite, got {state:?}"),
+                Step::Ask(Ask::Write(ops)) => ops,
+                state => panic!("expected a write, got {state:?}"),
             },
         }
     }
@@ -1399,9 +1345,9 @@ mod tests {
     /// pending create of `m1` staged under `tmp-1` with body `h-c`.
     fn land_mutable(tier: PimdirTier, body: Option<&str>) -> Vec<PimdirWriteOp> {
         crate::testlog::init();
-        let mut up = PimdirUpgrade::new("cards", vec![PimdirHandle::from("7")], tier);
+        let mut up = stepped("cards", vec![PimdirHandle::from("7")], tier);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(PimdirLoaded {
+        let _ = up.resume(Some(Answer::Load(PimdirLoaded {
             placements: vec![row("7", None, PimdirLevel::Meta)],
             ..Default::default()
         })));
@@ -1417,19 +1363,19 @@ mod tests {
             }),
             revision: Some(String::from("r1")),
         };
-        match up.resume(Some(PimdirArg::Fetch(vec![item]))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLoad {
+        match up.resume(Some(Answer::Fetch(vec![item]))) {
+            Step::Ask(Ask::Load {
                 selection: PimdirLoadSelection::Links(_),
                 ..
             }) => (),
             state => panic!("expected a link check, got {state:?}"),
         }
-        match up.resume(Some(PimdirArg::Load(PimdirLoaded {
+        match up.resume(Some(Answer::Load(PimdirLoaded {
             placements: vec![pending_create("tmp-1", "m1", &[])],
             ..Default::default()
         }))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         }
     }
 
@@ -1526,9 +1472,9 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
+        let _ = up.resume(Some(Answer::Load(loaded)));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1538,9 +1484,9 @@ mod tests {
             body: None,
             revision: None,
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let upserted = ops
@@ -1561,10 +1507,10 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-        let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        let _ = up.resume(Some(Answer::Load(loaded)));
+        let _ = up.resume(Some(Answer::Lookup(BTreeMap::new())));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1577,9 +1523,9 @@ mod tests {
             }),
             revision: None,
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         match &ops[0] {
             PimdirWriteOp::StoreObject { object, body } => {
@@ -1610,10 +1556,10 @@ mod tests {
             ..Default::default()
         };
 
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-        let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        let _ = up.resume(Some(Answer::Load(loaded)));
+        let _ = up.resume(Some(Answer::Lookup(BTreeMap::new())));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1626,9 +1572,9 @@ mod tests {
             }),
             revision: Some("r7".into()),
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
 
         let patched = ops
@@ -1651,14 +1597,14 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { tier, .. }) => {
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Fetch { tier, .. }) => {
                 assert_eq!(tier, PimdirTier::Meta);
             }
-            state => panic!("expected WantsFetch Meta, got {state:?}"),
+            state => panic!("expected a fetch Meta, got {state:?}"),
         }
     }
 
@@ -1671,11 +1617,11 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Complete(Ok(report)) => assert_eq!(report.upgraded, 0),
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Done(report) => assert_eq!(report.upgraded, 0),
             state => panic!("expected Complete(Ok), got {state:?}"),
         }
     }
@@ -1688,14 +1634,14 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, .. }) => {
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Fetch { handles, .. }) => {
                 assert_eq!(handles, vec![PimdirHandle::from("1")]);
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         }
     }
 
@@ -1706,58 +1652,14 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, .. }) => {
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Fetch { handles, .. }) => {
                 assert_eq!(handles, vec![PimdirHandle::from("1")]);
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_arg_errors() {
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
-        let _ = up.resume(None);
-        match up.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::MissingArg)) => {}
-            state => panic!("expected MissingArg, got {state:?}"),
-        }
-    }
-
-    /// An empty report would pass for a run that did nothing.
-    #[test]
-    fn a_completed_upgrade_does_not_resume() {
-        let mut placement = row("1", Some("x"), PimdirLevel::Full);
-        placement.object = Some(PimdirHash::from("h1"));
-        let loaded = PimdirLoaded {
-            placements: vec![placement],
-            checkpoint: None,
-            ..Default::default()
-        };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
-        let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
-
-        match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-        match up.resume(None) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn unexpected_arg_errors() {
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
-        let _ = up.resume(None);
-        match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Err(PimdirArgError::UnexpectedArg)) => {}
-            state => panic!("expected UnexpectedArg, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         }
     }
 
@@ -1768,12 +1670,11 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up =
-            PimdirUpgrade::new("inbox", vec![PimdirHandle::from("nope")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("nope")], PimdirTier::Meta);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Complete(Ok(report)) => assert_eq!(report.upgraded, 0),
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Done(report) => assert_eq!(report.upgraded, 0),
             state => panic!("expected Complete(Ok), got {state:?}"),
         }
     }
@@ -1785,15 +1686,15 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Full);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { tier, handles, .. }) => {
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Fetch { tier, handles, .. }) => {
                 assert_eq!(tier, PimdirTier::Full);
                 assert_eq!(handles, vec![PimdirHandle::from("1")]);
             }
-            state => panic!("expected WantsFetch Full, got {state:?}"),
+            state => panic!("expected a fetch Full, got {state:?}"),
         }
     }
 
@@ -1804,9 +1705,9 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("1")], PimdirTier::Meta);
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
+        let _ = up.resume(Some(Answer::Load(loaded)));
 
         let items = vec![PimdirFetchedItem {
             sort_key: Default::default(),
@@ -1816,14 +1717,14 @@ mod tests {
             body: None,
             revision: None,
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         assert!(ops.is_empty(), "nothing to write: {ops:?}");
 
-        match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => assert_eq!(report.upgraded, 0),
+        match up.resume(Some(Answer::Write)) {
+            Step::Done(report) => assert_eq!(report.upgraded, 0),
             state => panic!("expected Complete(Ok), got {state:?}"),
         }
     }
@@ -1839,20 +1740,20 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new(
+        let mut up = stepped(
             "inbox",
             vec![PimdirHandle::from("1"), PimdirHandle::from("2")],
             PimdirTier::Full,
         );
         let _ = up.resume(None);
-        let _ = up.resume(Some(PimdirArg::Load(loaded)));
+        let _ = up.resume(Some(Answer::Load(loaded)));
 
         let mut known = BTreeMap::new();
         known.insert(PimdirLinkId::from("msg-a"), held("h-a"));
 
-        let handles = match up.resume(Some(PimdirArg::LookupObject(known))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, .. }) => handles,
-            state => panic!("expected WantsFetch for the miss, got {state:?}"),
+        let handles = match up.resume(Some(Answer::Lookup(known))) {
+            Step::Ask(Ask::Fetch { handles, .. }) => handles,
+            state => panic!("expected a fetch for the miss, got {state:?}"),
         };
         assert_eq!(
             handles,
@@ -1871,10 +1772,10 @@ mod tests {
             }),
             revision: None,
         }];
-        let _ = up.resume(Some(PimdirArg::Fetch(items)));
+        let _ = up.resume(Some(Answer::Fetch(items)));
 
-        let report = match up.resume(Some(PimdirArg::Write)) {
-            PimdirCoroutineState::Complete(Ok(report)) => report,
+        let report = match up.resume(Some(Answer::Write)) {
+            Step::Done(report) => report,
             state => panic!("expected Complete(Ok), got {state:?}"),
         };
         assert_eq!(report.upgraded, 2);
@@ -1899,7 +1800,7 @@ mod tests {
     fn upgrade_with_lookup(
         placement: PimdirPlacement,
         known: BTreeMap<PimdirLinkId, PimdirHash>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirUpgradeReport, PimdirArgError>> {
+    ) -> Step<PimdirUpgradeReport> {
         let known: BTreeMap<PimdirLinkId, Vec<PimdirHeldObject>> = known
             .into_iter()
             .map(|(link, hash)| (link, held(hash.as_str())))
@@ -1910,13 +1811,11 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![handle], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![handle], PimdirTier::Full);
         let _ = up.resume(None);
 
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLookupObject(_)) => {
-                up.resume(Some(PimdirArg::LookupObject(known)))
-            }
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Lookup(_)) => up.resume(Some(Answer::Lookup(known))),
             state => state,
         }
     }
@@ -1927,8 +1826,8 @@ mod tests {
         let known = BTreeMap::from([(PimdirLinkId::from("msg-a"), PimdirHash::from("h-a"))]);
 
         let ops = match upgrade_with_lookup(based("2", "msg-a", None), known) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite (no fetch), got {state:?}"),
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write (no fetch), got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(placement) = &ops[0] else {
             panic!("expected UpsertPlacement, got {:?}", ops[0]);
@@ -1945,10 +1844,7 @@ mod tests {
 
     /// Runs a full upgrade of a placement stating the server object id
     /// `stated` past a lookup answering a holder stating `holder`.
-    fn upgrade_with_ids(
-        stated: Option<&str>,
-        holder: Option<&str>,
-    ) -> PimdirCoroutineState<PimdirYield, Result<PimdirUpgradeReport, PimdirArgError>> {
+    fn upgrade_with_ids(stated: Option<&str>, holder: Option<&str>) -> Step<PimdirUpgradeReport> {
         let mut placement = based("2", "msg-a", None);
         placement.server_object_id = stated.map(String::from);
         let mut held = held("h-a");
@@ -1959,12 +1855,10 @@ mod tests {
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![PimdirHandle::from("2")], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![PimdirHandle::from("2")], PimdirTier::Full);
         let _ = up.resume(None);
-        match up.resume(Some(PimdirArg::Load(loaded))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsLookupObject(_)) => {
-                up.resume(Some(PimdirArg::LookupObject(known)))
-            }
+        match up.resume(Some(Answer::Load(loaded))) {
+            Step::Ask(Ask::Lookup(_)) => up.resume(Some(Answer::Lookup(known))),
             state => state,
         }
     }
@@ -1975,10 +1869,10 @@ mod tests {
     #[test]
     fn a_body_links_only_under_an_equal_server_object_id() {
         match upgrade_with_ids(Some("M-1"), Some("M-2")) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, .. }) => {
+            Step::Ask(Ask::Fetch { handles, .. }) => {
                 assert_eq!(handles, vec![PimdirHandle::from("2")]);
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         }
         for (stated, holder) in [
             (Some("M-1"), Some("M-1")),
@@ -1986,8 +1880,8 @@ mod tests {
             (None, Some("M-2")),
         ] {
             match upgrade_with_ids(stated, holder) {
-                PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(_)) => {}
-                state => panic!("{stated:?} {holder:?}: expected WantsWrite, got {state:?}"),
+                Step::Ask(Ask::Write(_)) => {}
+                state => panic!("{stated:?} {holder:?}: expected a write, got {state:?}"),
             }
         }
     }
@@ -1999,11 +1893,11 @@ mod tests {
         let state = upgrade_with_lookup(based("card-1.vcf", "uid:card-1", Some("etag-1")), known);
 
         match state {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, tier, .. }) => {
+            Step::Ask(Ask::Fetch { handles, tier, .. }) => {
                 assert_eq!(tier, PimdirTier::Full);
                 assert_eq!(handles, vec![PimdirHandle::from("card-1.vcf")]);
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         }
     }
 
@@ -2018,22 +1912,17 @@ mod tests {
         placement
     }
 
-    /// Runs a full upgrade of one placement up to its yield after the load.
-    fn upgrade_full(
-        placement: PimdirPlacement,
-    ) -> (
-        PimdirUpgrade,
-        PimdirCoroutineState<PimdirYield, Result<PimdirUpgradeReport, PimdirArgError>>,
-    ) {
+    /// Runs a full upgrade of one placement up to its request after the load.
+    fn upgrade_full(placement: PimdirPlacement) -> (Upgrade, Step<PimdirUpgradeReport>) {
         let handle = placement.handle.clone();
         let loaded = PimdirLoaded {
             placements: vec![placement],
             checkpoint: None,
             ..Default::default()
         };
-        let mut up = PimdirUpgrade::new("inbox", vec![handle], PimdirTier::Full);
+        let mut up = stepped("inbox", vec![handle], PimdirTier::Full);
         let _ = up.resume(None);
-        let state = up.resume(Some(PimdirArg::Load(loaded)));
+        let state = up.resume(Some(Answer::Load(loaded)));
 
         (up, state)
     }
@@ -2044,17 +1933,17 @@ mod tests {
         let (_up, state) = upgrade_full(conflicted(None));
 
         match state {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsFetch { handles, tier, .. }) => {
+            Step::Ask(Ask::Fetch { handles, tier, .. }) => {
                 assert_eq!(tier, PimdirTier::Full);
                 assert_eq!(handles, vec![PimdirHandle::from("card-1.vcf")]);
             }
-            state => panic!("expected WantsFetch, got {state:?}"),
+            state => panic!("expected a fetch, got {state:?}"),
         }
 
         let (_up, state) = upgrade_full(conflicted(Some("h-remote")));
 
         match state {
-            PimdirCoroutineState::Complete(Ok(report)) => assert_eq!(report.fetched, 0),
+            Step::Done(report) => assert_eq!(report.fetched, 0),
             state => panic!("expected Complete(Ok), got {state:?}"),
         }
     }
@@ -2076,9 +1965,9 @@ mod tests {
             revision: Some(String::from("etag-2")),
         }];
 
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let PimdirWriteOp::UpsertPlacement(placement) = &ops[1] else {
             panic!("expected UpsertPlacement, got {:?}", ops[1]);
@@ -2115,8 +2004,8 @@ mod tests {
             base.object = Some(PimdirHash::from("h-base"));
         }
         let (mut up, state) = upgrade_full(placement);
-        if let PimdirCoroutineState::Yielded(PimdirYield::WantsLookupObject(_)) = state {
-            let _ = up.resume(Some(PimdirArg::LookupObject(BTreeMap::new())));
+        if let Step::Ask(Ask::Lookup(_)) = state {
+            let _ = up.resume(Some(Answer::Lookup(BTreeMap::new())));
         }
 
         let items = vec![PimdirFetchedItem {
@@ -2130,9 +2019,9 @@ mod tests {
             }),
             revision: Some(String::from("etag-1")),
         }];
-        let ops = match up.resume(Some(PimdirArg::Fetch(items))) {
-            PimdirCoroutineState::Yielded(PimdirYield::WantsWrite(ops)) => ops,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let ops = match up.resume(Some(Answer::Fetch(items))) {
+            Step::Ask(Ask::Write(ops)) => ops,
+            state => panic!("expected a write, got {state:?}"),
         };
         let patched = ops
             .iter()

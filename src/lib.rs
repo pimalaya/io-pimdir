@@ -35,12 +35,11 @@
 //!
 //! ## The engine
 //!
-//! The five verbs are I/O-free coroutines under the [`coroutine`]
-//! contract: [`open`], [`upgrade`], [`mutate`], [`sync`] and [`rekey`]
-//! (SYNC.md §1). Each yields requests to the two seams, [`load`] and
-//! [`change`] on the storage side and [`remote`] on the connector side,
-//! and a caller resumes it with the answers. Nothing here opens a socket
-//! or a file.
+//! The five verbs are io-free coroutines, plain async functions: [`open`],
+//! [`upgrade`], [`mutate`], [`sync`] and [`rekey`] (SYNC.md §1). Each asks
+//! the requests of [`coroutine`] of two seams, [`load`] and [`change`] on
+//! the storage side and [`remote`] on the connector side, and a host pumps
+//! it with the answers. Nothing here opens a socket or a file.
 //!
 //! ## The client
 //!
@@ -140,6 +139,8 @@ pub mod remote;
 pub mod search;
 pub mod security;
 pub mod sql;
+#[cfg(test)]
+mod stepped;
 pub mod summary;
 pub mod sync;
 #[cfg(test)]

@@ -115,7 +115,7 @@ impl PimdirPimSession {
 
     /// Fails unless `collection` is one of `domain` in its account that a
     /// source syncs, the only place a staged write ever leaves the store.
-    pub fn check_writable(&self, domain: PimdirItemDomain, collection: &str) -> Result<()> {
+    pub(crate) fn check_writable(&self, domain: PimdirItemDomain, collection: &str) -> Result<()> {
         self.check_collection(domain, collection)?;
 
         let sources = self.reader.collection_sources(collection);
@@ -289,7 +289,7 @@ impl PimdirPimSession {
     /// collection holds or has queued is refused, nothing queued, and so is
     /// an online meeting no source creates
     /// ([`check_online_meeting`](Self::check_online_meeting)).
-    pub fn add_item(
+    pub(crate) fn add_item(
         &self,
         domain: PimdirItemDomain,
         collection: &str,
@@ -330,8 +330,7 @@ impl PimdirPimSession {
     /// `if_match` gates the write on the version of the item, the queue
     /// folded in, and the action then names that body as the one it
     /// replaces. No version comes back, the owner giving it. A calendar item
-    /// newly asking for an online meeting is refused as
-    /// [`Self::add_item`] refuses it.
+    /// newly asking for an online meeting is refused as an added one is.
     pub fn update_item(
         &self,
         domain: PimdirItemDomain,
@@ -411,7 +410,7 @@ impl PimdirPimSession {
     /// The body of a calendar item is queued whole, what it asks of the
     /// store being the user's (STORAGE §18); a card's loses its `X-PIMDIR-`
     /// properties.
-    pub fn stage_item(
+    pub(crate) fn stage_item(
         &self,
         domain: PimdirItemDomain,
         collection: &str,
@@ -434,7 +433,7 @@ impl PimdirPimSession {
     ///
     /// The store's own gate lets the ask through where the sources declare
     /// nothing, and nobody would act on it.
-    pub fn check_online_meeting(
+    pub(crate) fn check_online_meeting(
         &self,
         calendar: &str,
         seq: Option<i64>,

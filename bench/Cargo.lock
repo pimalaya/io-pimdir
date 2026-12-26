@@ -161,13 +161,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
+
+[[package]]
 name = "io-pimdir"
-version = "0.20.4"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "encoding_rs",
  "fs4",
  "ical-rs",
+ "io-free",
  "jiff",
  "libc",
  "log",

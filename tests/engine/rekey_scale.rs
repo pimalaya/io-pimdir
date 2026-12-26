@@ -13,11 +13,22 @@
 //! Ignored by default: it measures, and asserts only that every member is
 //! carried. The numbers are indicative, one machine's.
 
-use std::time::{Duration, Instant};
+use std::{
+    pin::pin,
+    time::{Duration, Instant},
+};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
-    rekey::PimdirRekey,
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+        PimdirStoreYield,
+    },
+    rekey::pimdir_rekey,
     remote::PimdirRemote,
     sync::PimdirSyncOptions,
 };
@@ -41,36 +52,56 @@ fn rekey(count: usize) -> (Duration, Duration, Duration, usize) {
     client.sync("inbox", PimdirSyncOptions::default()).unwrap();
     client.remote_mut().renumber("inbox", 1);
 
-    let mut coroutine = PimdirRekey::new("inbox");
+    let rekey = pin!(pimdir_rekey(
+        Io::<PimdirEngine>::new(),
+        "inbox".into(),
+        false
+    ));
+    let mut pump = Pump::<PimdirEngine, _, _>::new(rekey, ReadBufferNone::default());
     let (mut engine, mut write, mut other) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-    let mut arg: Option<PimdirArg> = None;
     let report = loop {
         let start = Instant::now();
-        let state = coroutine.resume(arg.take());
+        let state = pump.resume();
         engine += start.elapsed();
-        let yielded = match state {
-            PimdirCoroutineState::Complete(report) => break report.unwrap(),
-            PimdirCoroutineState::Yielded(yielded) => yielded,
+        let (request, answer) = match state {
+            PumpState::Complete(report) => break report.unwrap(),
+            PumpState::Yielded { request, answer } => (request, answer),
         };
-        let writing = matches!(yielded, PimdirYield::WantsWrite(_));
+        let writing = matches!(
+            request,
+            PimdirEngineYield::Store(PimdirStoreYield::Write(_))
+        );
         let start = Instant::now();
-        arg = Some(match client.store.service(yielded).unwrap() {
-            Ok(arg) => arg,
-            Err(PimdirYield::WantsEnumerate {
-                collection,
-                request,
-            }) => PimdirArg::Enumerate(client.remote.enumerate(&collection, request).unwrap()),
-            Err(PimdirYield::WantsFetch {
-                collection,
-                handles,
-                tier,
-            }) => PimdirArg::Fetch(client.remote.fetch(&collection, handles, tier).unwrap()),
-            Err(_) => unreachable!(),
-        });
+        let output = match request {
+            PimdirEngineYield::Store(request) => {
+                PimdirEngineOutput::Store(client.store.serve(request).unwrap())
+            }
+            PimdirEngineYield::Remote(request) => PimdirEngineOutput::Remote(match request {
+                PimdirRemoteYield::Enumerate(params) => PimdirRemoteOutput::Enumerate(
+                    client
+                        .remote
+                        .enumerate(&params.collection, params.request)
+                        .unwrap(),
+                ),
+                PimdirRemoteYield::Fetch(params) => PimdirRemoteOutput::Fetch(
+                    client
+                        .remote
+                        .fetch(&params.collection, params.handles, params.tier)
+                        .unwrap(),
+                ),
+                PimdirRemoteYield::Push(params) => PimdirRemoteOutput::Push(
+                    client
+                        .remote
+                        .push(&params.collection, params.changes)
+                        .unwrap(),
+                ),
+            }),
+        };
         match writing {
             true => write += start.elapsed(),
             false => other += start.elapsed(),
         }
+        answer.reply(output);
     };
     assert_eq!(report.rekeyed, count);
     (engine, write, other, report.rekeyed)

@@ -2427,10 +2427,6 @@ pub enum PimdirError {
     /// §3).
     #[cfg(feature = "search")]
     IndexQueryOnly(PathBuf),
-    /// The index refresh was resumed out of turn (SEARCH §4): a bug in
-    /// `PimdirIndex::refresh`, never in the store or the index.
-    #[cfg(feature = "search")]
-    Refresh(crate::coroutine::PimdirArgError),
 }
 
 impl PimdirError {
@@ -2492,7 +2488,6 @@ impl PimdirError {
     /// | `lock-replaced` | [`LockReplaced`](Self::LockReplaced) |
     /// | `backup-occupied` | [`Occupied`](Self::Occupied) |
     /// | `index-query-only` | `IndexQueryOnly` (feature `search`) |
-    /// | `index-refresh-broken` | `Refresh` (feature `search`) |
     pub fn code(&self) -> &'static str {
         match self {
             Self::Sql(_) => "sql",
@@ -2557,8 +2552,6 @@ impl PimdirError {
             Self::Occupied(_) => "backup-occupied",
             #[cfg(feature = "search")]
             Self::IndexQueryOnly(_) => "index-query-only",
-            #[cfg(feature = "search")]
-            Self::Refresh(_) => "index-refresh-broken",
         }
     }
 }
@@ -2815,8 +2808,6 @@ impl fmt::Display for PimdirError {
                 "Pimdir search index {} is open for queries alone: only its indexer refreshes it",
                 index.display()
             ),
-            #[cfg(feature = "search")]
-            Self::Refresh(err) => write!(f, "Pimdir index refresh failed: {err}"),
         }
     }
 }
@@ -2829,8 +2820,6 @@ impl std::error::Error for PimdirError {
             Self::Json(err) => Some(err),
             #[cfg(feature = "search")]
             Self::Unanswerable(err) => Some(err),
-            #[cfg(feature = "search")]
-            Self::Refresh(err) => Some(err),
             _ => None,
         }
     }

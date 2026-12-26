@@ -8,14 +8,22 @@
 
 #![cfg(feature = "client")]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, pin::pin};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::PimdirChange,
     client::{PimdirError, PimdirSourceStore, PimdirStore, producer::PimdirProducer},
     codec::{PimdirAction, PimdirSupersedes},
     collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCoverage, PimdirCursor},
-    coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+        PimdirStoreYield,
+    },
     load::PimdirLoadSelection,
     mutate::PimdirMutation,
     object::PimdirObject,
@@ -26,7 +34,7 @@ use io_pimdir::{
         PimdirTier,
     },
     summary::{PimdirSummary, mail::PimdirMailSummary},
-    sync::{PimdirSyncOptions, PimdirSyncReport},
+    sync::{PimdirSyncOptions, PimdirSyncReport, pimdir_sync},
 };
 
 const MAIL: &str = "message/rfc822";
@@ -239,64 +247,71 @@ fn coverage(store: &PimdirSourceStore, collection: &str) -> PimdirCoverage {
     loaded.coverage.expect("a coverage")
 }
 
-/// What one run yielded besides its loads.
+/// What one run asked besides its loads.
 #[derive(Debug, Default, PartialEq)]
-struct Yields {
+struct Asked {
     writes: usize,
     pushes: usize,
     fetches: usize,
     enumerations: usize,
 }
 
-/// Runs a sync of `collection` by hand, counting what it yields.
+/// Runs a sync of `collection` by hand, counting what it asks.
 fn run(
     store: &mut PimdirSourceStore,
     remote: &mut Remote,
     collection: &str,
-) -> (PimdirSyncReport, Yields) {
-    let mut yields = Yields::default();
+) -> (PimdirSyncReport, Asked) {
+    let mut asked = Asked::default();
     let options = PimdirSyncOptions::default();
-    let mut sync = store
+    let mut params = store
         .prepare_sync(collection, options, remote.scope_bound())
-        .unwrap()
-        .heads(remote.heads());
-    let mut arg = None;
-    let report = loop {
-        let yielded = match sync.resume(arg.take()) {
-            PimdirCoroutineState::Complete(report) => break report.unwrap(),
-            PimdirCoroutineState::Yielded(yielded) => yielded,
-        };
-        if let PimdirYield::WantsWrite(_) = yielded {
-            yields.writes += 1;
+        .unwrap();
+    params.heads = remote.heads();
+    let mut report = PimdirSyncReport::default();
+    {
+        let sync = pin!(pimdir_sync(Io::<PimdirEngine>::new(), params, &mut report));
+        let mut pump = Pump::<PimdirEngine, _, _>::new(sync, ReadBufferNone::default());
+        loop {
+            let (request, answer) = match pump.resume() {
+                PumpState::Complete(out) => break out.unwrap(),
+                PumpState::Yielded { request, answer } => (request, answer),
+            };
+            answer.reply(match request {
+                PimdirEngineYield::Store(request) => {
+                    if let PimdirStoreYield::Write(_) = request {
+                        asked.writes += 1;
+                    }
+                    PimdirEngineOutput::Store(store.serve(request).unwrap())
+                }
+                PimdirEngineYield::Remote(request) => PimdirEngineOutput::Remote(match request {
+                    PimdirRemoteYield::Enumerate(params) => {
+                        asked.enumerations += 1;
+                        PimdirRemoteOutput::Enumerate(
+                            remote
+                                .enumerate(&params.collection, params.request)
+                                .unwrap(),
+                        )
+                    }
+                    PimdirRemoteYield::Fetch(params) => {
+                        asked.fetches += 1;
+                        PimdirRemoteOutput::Fetch(
+                            remote
+                                .fetch(&params.collection, params.handles, params.tier)
+                                .unwrap(),
+                        )
+                    }
+                    PimdirRemoteYield::Push(params) => {
+                        asked.pushes += 1;
+                        PimdirRemoteOutput::Push(
+                            remote.push(&params.collection, params.changes).unwrap(),
+                        )
+                    }
+                }),
+            });
         }
-        arg = Some(match store.service(yielded).unwrap() {
-            Ok(arg) => arg,
-            Err(PimdirYield::WantsEnumerate {
-                collection,
-                request,
-            }) => {
-                yields.enumerations += 1;
-                PimdirArg::Enumerate(remote.enumerate(&collection, request).unwrap())
-            }
-            Err(PimdirYield::WantsFetch {
-                collection,
-                handles,
-                tier,
-            }) => {
-                yields.fetches += 1;
-                PimdirArg::Fetch(remote.fetch(&collection, handles, tier).unwrap())
-            }
-            Err(PimdirYield::WantsPush {
-                collection,
-                changes,
-            }) => {
-                yields.pushes += 1;
-                PimdirArg::Push(remote.push(&collection, changes).unwrap())
-            }
-            Err(_) => unreachable!("a storage yield is serviced"),
-        });
-    };
-    (report, yields)
+    }
+    (report, asked)
 }
 
 fn object_of(bytes: &[u8]) -> PimdirObject {
@@ -326,7 +341,7 @@ fn a_settled_collection_derives_nothing_from_an_empty_delta() {
     for (collection, _) in listed {
         let (report, yields) = run(&mut store, &mut remote, &collection.0);
         assert_eq!(report, PimdirSyncReport::default(), "{collection:?}");
-        let expected = Yields {
+        let expected = Asked {
             enumerations: 1,
             ..Default::default()
         };

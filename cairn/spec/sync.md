@@ -201,9 +201,9 @@ A `Created` placement SHALL derive no `Add` from a page before the last of a rou
 `PimdirSyncReport::pushed` SHALL count the changes this run derived and the remote accepted, not the results the consumer reported: a result naming a handle nobody pushed, or naming one twice, cannot inflate it.
 
 ### Requirement: A run records its pushes in bounded chunks
-A sync SHALL push its derived changes in bounded chunks, yielding the writes a chunk produced before the next chunk is pushed: one `WantsPush` per chunk, each followed by the `WantsWrite` recording its outcomes. The bound is the engine's (`PimdirSync::PUSH_CHUNK`), not a consumer option, because what it bounds is a crash window rather than throughput.
+A sync SHALL push its derived changes in bounded chunks, asking the write of what a chunk produced before the next chunk is pushed: one `PimdirChangePush` per chunk, each followed by the `PimdirBatchWrite` recording its outcomes. The bound is the engine's (`PIMDIR_SYNC_PUSH_CHUNK`), not a consumer option, because what it bounds is a crash window rather than throughput.
 
-Pushes stay at-least-once, but the window is one chunk rather than one run: a crash between a serviced push and the write recording it replays only the chunk whose write never landed, since every earlier chunk is already recorded and a later one was never sent. A driver therefore MUST NOT assume one push and one write per run; the reference driver services yields in a loop and needs no change.
+Pushes stay at-least-once, but the window is one chunk rather than one run: a crash between a serviced push and the write recording it replays only the chunk whose write never landed, since every earlier chunk is already recorded and a later one was never sent. A driver therefore MUST NOT assume one push and one write per run; the reference client answers requests in a loop and needs no change.
 
 Only the handles of the chunk being serviced SHALL be resolved when its outcomes land: a handle a chunk never reported on is left pending exactly as before, and a later chunk's handles are still waiting for their own outcome.
 
@@ -223,7 +223,7 @@ A connector whose source's state did not move hands back the checkpoint it was g
 #### Scenario: A mailbox nothing happened in
 - GIVEN a source holding checkpoint `c0` and a delta answering no member, no vanished handle and `c0`
 - WHEN the run completes
-- THEN it yielded no `WantsWrite` (src/sync.rs `a_delta_finding_nothing_under_the_same_checkpoint_writes_nothing`, which failed before the change: one write holding `SetCheckpoint` to `c0`)
+- THEN it asked no `PimdirBatchWrite` (src/sync.rs `a_delta_finding_nothing_under_the_same_checkpoint_writes_nothing`, which failed before the change: one write holding `SetCheckpoint` to `c0`)
 
 #### Scenario: The checkpoint moved, nothing else
 - GIVEN the same source and a delta answering nothing but `c1`
@@ -284,7 +284,7 @@ This is a shape requirement rather than a behaviour one, and it is stated becaus
 A delta snapshot keeps its own rule for which of the joined handles is a candidate: the ones it reported changed or vanished, plus every locally non-clean handle, whose pending push it would otherwise never revisit. A never-based one (a staged create) is a candidate with no remote state to merge against, since the enumeration will not mention it until it lands.
 
 ### Requirement: A write batch is bounded and cut between candidates
-The merge SHALL hand a write batch over once it holds `PimdirSync::WRITE_CHUNK` writes, rather than holding one write per member until the last candidate is resolved. What this bounds is memory rather than a crash window: a lost batch costs a re-merge, where a lost push costs a round trip. It is 4,096 (1,024 until 2026-11-21), above a page of 1,000 new members, two writes each plus the round's, so such a page lands in one transaction; at 1,024 a page past about 510 new members split in two, 3,925 transactions for 3,535 pages on the 517k bench (pimdir the-write-path-before-the-freeze, prototypes-2026-11-21.md, item 4).
+The merge SHALL hand a write batch over once it holds `PIMDIR_SYNC_WRITE_CHUNK` writes, rather than holding one write per member until the last candidate is resolved. What this bounds is memory rather than a crash window: a lost batch costs a re-merge, where a lost push costs a round trip. It is 4,096 (1,024 until 2026-11-21), above a page of 1,000 new members, two writes each plus the round's, so such a page lands in one transaction; at 1,024 a page past about 510 new members split in two, 3,925 transactions for 3,535 pages on the 517k bench (pimdir the-write-path-before-the-freeze, prototypes-2026-11-21.md, item 4).
 
 A batch SHALL be cut between candidates and never inside one. The writes one candidate derives are consistent only together: a vanished local edit is a `Superseded` drop of its handle beside the `Created` upsert carrying its body, and a cut between them would lose that body if the next batch never landed.
 
@@ -296,7 +296,7 @@ The checkpoint rule is unchanged and is what makes a partially merged run safe t
 - THEN the writes arrive in several batches, and only the last one carries the checkpoint
 
 ### Requirement: A refused delete is decided from the other sources
-A local delete that cannot go, `push` false, `rights.remove` false, or a move's staged edit that cannot ride ahead of it (the move must not go without the edit, or the relocated member would carry the body the edit replaced), SHALL be decided from whether another source syncs the collection, which the consumer states through `PimdirSync::beside_other_sources` (pimdir SYNC §5). The std client answers it from `collection_sources`, the sources holding a binding or a checkpoint in the collection, this handle's own left out.
+A local delete that cannot go, `push` false, `rights.remove` false, or a move's staged edit that cannot ride ahead of it (the move must not go without the edit, or the relocated member would carry the body the edit replaced), SHALL be decided from whether another source syncs the collection, which the consumer states through `PimdirSyncParams::beside_others` (pimdir SYNC §5). The std client answers it from `collection_sources`, the sources holding a binding or a checkpoint in the collection, this handle's own left out.
 
 A source alone reverts: the delete alone is undone and the placement lands on what it still owes with whatever it had cached, `Conflict` while it carries an unresolved divergence, `Dirty` while it carries a staged body its base does not hold, and `Clean` when it owes neither. The move destination the tombstone carried SHALL be dropped with the delete it belonged to. A source beside another holds the tombstone as it is, since a revert would read as a resurrection there and the other source pushes the delete; the row stays in the trash until that source has dropped it. Either way the engine SHALL derive no push and SHALL NOT apply the delete to the replica.
 
@@ -372,7 +372,7 @@ Every member a page lists SHALL be named in the page's write from its `PimdirRem
 `Join`, `Merge` and `Candidate`, the walk of both sides in handle order and the delta rule narrowing it, live in `sync/join.rs`; the unit tests of every verb live beside their module in a `tests.rs`. A module with code and submodules is `foo.rs` plus `foo/`.
 
 ### Requirement: A run chooses its listing from the coverage
-A sync SHALL read the source's checkpoint, coverage and round first, a `Handles` load naming none, and ask for one listing (`PimdirEnumerate`: a `PimdirListing` and a `PimdirScope`, pimdir SYNC §5): the open round resumed from its cursor when it lists the scope asked for and is a band round exactly when this run would list a band (`PimdirRound::band`); else a round, opened in the write of its first page, when no round ever closed a round is open over another scope or of the other kind, `full` is set, or the scope reaches outside the coverage, over the band alone when the connector's checkpoint is bound to no scope (`PimdirRemote::scope_bound`, `PimdirSync::scope_bound`) and the band adjoins the coverage; else a delta from the checkpoint, recording the narrower coverage (`SetCoverage`) when the scope lies strictly inside it. A connector answering a round to a delta request has one opened over the scope; one answering a delta to a round request is merged as a delta. A cursor the source rejects (`PimdirEnumerated::CursorRejected`) restarts the round under a new id; a rejected delta checkpoint opens a round.
+A sync SHALL read the source's checkpoint, coverage and round first, a `Handles` load naming none, and ask for one listing (`PimdirEnumerate`: a `PimdirListing` and a `PimdirScope`, pimdir SYNC §5): the open round resumed from its cursor when it lists the scope asked for and is a band round exactly when this run would list a band (`PimdirRound::band`); else a round, opened in the write of its first page, when no round ever closed a round is open over another scope or of the other kind, `full` is set, or the scope reaches outside the coverage, over the band alone when the connector's checkpoint is bound to no scope (`PimdirRemote::scope_bound`, `PimdirSyncParams::scope_bound`) and the band adjoins the coverage; else a delta from the checkpoint, recording the narrower coverage (`SetCoverage`) when the scope lies strictly inside it. A connector answering a round to a delta request has one opened over the scope; one answering a delta to a round request is merged as a delta. A cursor the source rejects (`PimdirEnumerated::CursorRejected`) restarts the round under a new id; a rejected delta checkpoint opens a round.
 
 #### Scenario: A widening on IMAP
 - GIVEN a coverage since September and a connector bound to no scope
@@ -385,7 +385,7 @@ A sync SHALL read the source's checkpoint, coverage and round first, a `Handles`
 - THEN it restarts the round as a band round rather than resuming it from its cursor
 
 ### Requirement: A round lands page by page
-Every page SHALL land in one write: its members named and merged, the handles it listed stamped with the round's id after its upserts (`Stamp`), and, in the write after its last push chunk, its cursor with any checkpoint it carries (`SetRoundCursor`) or, on its last page, the round closed (`CloseRound`) with the checkpoint that page carried, else the one an earlier page carried, else the source's own, and the coverage of its scope or of the band's span; `OpenRound` leads the batch of the round's first page. A page before the last merges its members and vanished handles alone; a delta and a round's last page merge as a delta. A round interrupted between pages keeps what landed, and `PimdirSync::report` answers what those pages did.
+Every page SHALL land in one write: its members named and merged, the handles it listed stamped with the round's id after its upserts (`Stamp`), and, in the write after its last push chunk, its cursor with any checkpoint it carries (`SetRoundCursor`) or, on its last page, the round closed (`CloseRound`) with the checkpoint that page carried, else the one an earlier page carried, else the source's own, and the coverage of its scope or of the band's span; `OpenRound` leads the batch of the round's first page. A page before the last merges its members and vanished handles alone; a delta and a round's last page merge as a delta. A round interrupted between pages keeps what landed, and the report its caller lent ([coroutine](coroutine.md)) holds what those pages did.
 
 #### Scenario: An interrupted round resumes
 - GIVEN a round whose first page landed with the cursor `p1` before the connector failed
@@ -448,7 +448,7 @@ A placement holding a body over a base naming a revision and no body (`PimdirPla
 `PimdirSyncOptions::scope` is unbounded by default. `PimdirSourceStore::sync` and `prepare_sync` SHALL refuse a bounded scope on a collection whose kind is not `message/rfc822`, naming the kind (`PimdirError::Scope`), and before it a scope one of whose bounds is not an instant in UTC at seconds precision (`2026-10-01T00:00:00Z`), naming the bound (`PimdirError::ScopeBound`, `scope-invalid`): the schema holds a bound in no other shape (STORAGE §13), and a `date` compares with it as text.
 
 ### Requirement: A resumed round lists its head first
-A run resuming an open round SHALL first ask for the round's head when the connector lists heads (`PimdirRemote::heads`, `PimdirSync::heads`). The head is a delta head from the round's checkpoint, or for a band round from the source's checkpoint, when the connector lists delta heads; else a band head from `round_started_at`, when it lists band heads; else none. It is checked against the run's scope and merged as a page before the last.
+A run resuming an open round SHALL first ask for the round's head when the connector lists heads (`PimdirRemote::heads`, `PimdirSyncParams::heads`). The head is a delta head from the round's checkpoint, or for a band round from the source's checkpoint, when the connector lists delta heads; else a band head from `round_started_at`, when it lists band heads; else none. It is checked against the run's scope and merged as a page before the last.
 
 A delta head stamps its members and records its checkpoint as the round's (`SetRoundCursor` with no cursor). A band head stamps nothing and records nothing, the round's last page listing its band again. Neither derives an `Add`, infers an absence or moves the cursor. `HeadRejected` restarts the round over the run's scope, never a band, and `NoHead` resumes the round (pimdir SYNC §5, vectors/sync/62 to 69).
 
@@ -476,7 +476,7 @@ A delta head stamps its members and records its checkpoint as the round's (`SetR
 - THEN the member moves into archive under its handle, never in two places, and inbox's delete passes with nothing left (tests/engine/supersedes.rs, vectors/sync 73); without a move the create is refused and the source kept
 
 ### Requirement: A page that cannot be resumed past is refused
-A round page (`complete`) that is neither `last` nor carries a cursor SHALL complete the sync with `PimdirArgError::UnresumablePage`, writing nothing of the page: read as the last, it would find absent every member the round has not listed (pimdir SYNC §4). What earlier pages landed stays, the round open. A last page carrying a cursor closes the round.
+A round page (`complete`) that is neither `last` nor carries a cursor SHALL complete the sync with `PimdirListingError::Unresumable`, writing nothing of the page: read as the last, it would find absent every member the round has not listed (pimdir SYNC §4). What earlier pages landed stays, the round open. A last page carrying a cursor closes the round.
 
 #### Scenario: A connector dropping its cursor
 - GIVEN two synced bindings and a round page listing one of them with `last` false and no cursor
@@ -538,7 +538,7 @@ A message SHALL agree with any row holding its key, a pending create of this sou
 - THEN the member is keyed `dup:basic-1@example.org#<handle>`, the create `dup:basic-1@example.org#\u{1}basic-1@example.org` under its own provisional handle, and the retained row stays in the trash as it was (vectors/sync/109, 110; tests/another_message.rs `an_add_of_another_message_over_a_retained_one_is_minted_apart`)
 
 ### Requirement: A body is verified before it is pushed
-Before a chunk is pushed, the sync SHALL yield `PimdirYield::WantsVerify` with every body its changes upload (an `Add` holding no origin, an `Update`), answered by `PimdirArg::Verified`, the bodies whose blob reads whole and hashes to its name (`PimdirSourceStore::verify`, pimdir STORAGE §7). A change whose body is missing or corrupt SHALL be withheld, its placement left as the merge wrote it, and counted in `PimdirSyncReport::unreadable` (vectors/sync/94); the owner answering the verification moves a body failing its name into quarantine/ (store.md).
+Before a chunk is pushed, the sync SHALL ask `PimdirBodyVerify` for every body its changes upload (an `Add` holding no origin, an `Update`), answered by the bodies whose blob reads whole and hashes to its name (`PimdirSourceStore::verify`, pimdir STORAGE §7). A change whose body is missing or corrupt SHALL be withheld, its placement left as the merge wrote it, and counted in `PimdirSyncReport::unreadable` (vectors/sync/94); the owner answering the verification moves a body failing its name into quarantine/ (store.md).
 
 ### Requirement: An event follows its commit
 A sync SHALL report an event only once the write recording it has been answered, and every event of an answered write (pimdir SYNC §5): the events derived for a batch wait in the coroutine and move to the report when the write is answered, so a run whose write fails reports nothing of it.
@@ -584,7 +584,7 @@ A round that named no member, none of its pages nor heads listing one in this ru
 - THEN nothing is dropped, the page lands with its checkpoint and no cursor, and the run reports 19 absent of 19 (vectors/sync/106; resumed across runs, tests/scoped_sync.rs `a_resumed_round_naming_no_member_parks` and `a_resumed_round_an_earlier_page_named_closes_on_an_empty_last_page`)
 
 ### Requirement: A delta page is the last
-A delta page (not `complete`) that is not `last` SHALL complete the sync with `PimdirArgError::UnresumablePage`, writing nothing of it: a delta is one page, always the last, and its checkpoint would claim the changes the pages it says follow list (pimdir SYNC §4; sync-audit S12).
+A delta page (not `complete`) that is not `last` SHALL complete the sync with `PimdirListingError::Unresumable`, writing nothing of it: a delta is one page, always the last, and its checkpoint would claim the changes the pages it says follow list (pimdir SYNC §4; sync-audit S12).
 
 #### Scenario: A paged delta
 - GIVEN a delta page with `last` false, a cursor and a checkpoint
