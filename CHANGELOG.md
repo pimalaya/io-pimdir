@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - **BREAKING**: Removed `PimdirCoroutine`, `PimdirCoroutineState`, `PimdirYield`, `PimdirArg` and `PimdirArgError`, `PimdirMutateError::Arg` with its code `coroutine-arg`, and `PimdirError::Refresh`: io-free refuses an answer out of turn. The store on disk does not change.
 
+### Security
+
+- Fixed index.hits, the table the search index answers its counts from, being created under the umask, so readable by every user of the machine where its directory is: it is `0600`, as every file of a store.
+
 ## [1.0.0] - 2026-11-26
 
 The crate follows pimdir's storage-v1.0.0, sync-v1.0.0 and search-v1.0.0. A store any 0.x release wrote is refused, never migrated: sync it until nothing is pending with the last 0.x binary, then let a 1.x engine create a new one. An index of a draft is rebuilt.

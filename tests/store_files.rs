@@ -117,8 +117,8 @@ fn a_created_store_holds_directories_0700_and_files_0600() {
     }
 }
 
-/// index.db, its `-wal` and `-shm` and index.lock are `0600` too (SEARCH
-/// §3, STORAGE §18).
+/// index.db, its `-wal` and `-shm`, index.lock and index.hits are `0600`
+/// too (SEARCH §3, STORAGE §18).
 #[cfg(all(feature = "search", feature = "indexer"))]
 #[test]
 fn the_index_files_are_0600() {
@@ -132,7 +132,13 @@ fn the_index_files_are_0600() {
         .refresh(&PimdirIndexRefreshOptions::default())
         .unwrap();
 
-    for name in ["index.db", "index.db-wal", "index.db-shm", "index.lock"] {
+    for name in [
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "index.lock",
+        "index.hits",
+    ] {
         assert_eq!(mode(&dir.path().join(name)), 0o600, "{name}");
     }
 }
