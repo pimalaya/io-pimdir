@@ -42,6 +42,10 @@ const DAY: i64 = 86_400;
 /// any offset from UTC and a transition together.
 const DRIFT: i64 = DAY;
 
+/// The largest `COUNT` read as written: the occurrences before a window are
+/// counted one by one, and one event would hold the whole listing.
+const COUNT_MAX: u32 = 200_000;
+
 /// A window of time, a bound left out being open.
 pub(super) struct Window {
     start: Option<Bound>,
@@ -190,9 +194,10 @@ impl Window {
 }
 
 /// The recurrence of `event` without what drops an occurrence of it, its
-/// rules running a day past their `UNTIL`: an exclusion or an `UNTIL`
-/// written on another clock than the series' takes a zone to read.
-/// [`gone`] gathers the exclusions that take none.
+/// rules running a day past their `UNTIL`, and past a `COUNT` over
+/// [`COUNT_MAX`]: an exclusion or an `UNTIL` written on another clock than
+/// the series' takes a zone to read. [`gone`] gathers the exclusions that
+/// take none.
 fn loosened(event: &IcalComponent<'_>) -> IcalRecurSet {
     let mut set = IcalRecurSet::of_component(event);
     set.exrules.clear();
@@ -202,6 +207,7 @@ fn loosened(event: &IcalComponent<'_>) -> IcalRecurSet {
     for rule in &mut set.rules {
         let later = |at: IcalRecurDateTime| IcalRecurDateTime::from_seconds(at.seconds() + DAY);
         rule.until = rule.until.map(later);
+        rule.count = rule.count.filter(|count| *count <= COUNT_MAX);
     }
 
     set
@@ -449,6 +455,24 @@ mod tests {
                 }
             },
         )
+    }
+
+    /// The occurrences a `COUNT` counts are walked one by one: one too
+    /// large to walk is left out, as no bound at all, which drops nothing.
+    #[test]
+    fn a_count_too_large_to_walk_is_left_out() {
+        let count = |rule: &str| {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:s\r\n\
+                 DTSTART:19700101T000000Z\r\n{rule}\r\n\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let cst = IcalCst::parse(body.as_bytes()).unwrap();
+            loosened(&cst.decode().components[0]).rules[0].count
+        };
+
+        assert_eq!(Some(200), count("RRULE:FREQ=DAILY;COUNT=200"));
+        assert_eq!(None, count("RRULE:FREQ=SECONDLY;COUNT=4000000000"));
     }
 
     proptest! {
