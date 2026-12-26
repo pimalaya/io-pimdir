@@ -23,4 +23,4 @@ libc = { version = "0.2", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-free = { git = "https://github.com/io-free/io-free", branch = "master" }
